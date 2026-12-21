@@ -1,459 +1,310 @@
-import os
+"""Prepare trusted STCCR archives from the original TSV files or SNAP Gowalla."""
+
 import argparse
+from collections import Counter, defaultdict
 import configparser
-import pandas as pd
-import math
-import sys
-sys.path.append('..')
-from utils import *
-from sample_v3 import Sample
+import csv
+from datetime import datetime, timedelta, timezone
+import gzip
+from pathlib import Path
+from typing import NamedTuple
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+if __package__:
+    from .sample_v3 import samples, sessions_for_user
+else:
+    from sample_v3 import samples, sessions_for_user
+
+
+class Event(NamedTuple):
+    utc: float
+    venue: str
+    local: datetime
+
+
+def _utc(value):
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        dt = datetime.strptime(value, "%a %b %d %H:%M:%S %z %Y")
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _raw_data(root, data, gowalla):
+    low_lat, high_lat, low_lon, high_lon = (data.getfloat(x) for x in ("x1", "x2", "y1", "y2"))
+    city = data["dataset_name"]
+    venues = {}
+    users = defaultdict(list)
+
+    if gowalla is not None:
+        # Filter coordinates before timestamp conversion. SNAP has no categories.
+        zone = ZoneInfo(data["timezone"])
+        opener = gzip.open if gowalla.suffix == ".gz" else open
+        with opener(gowalla, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                user, value, lat, lon, venue = line.rstrip().split("\t")
+                lat = float(lat)
+                if not low_lat <= lat <= high_lat:
+                    continue
+                lon = float(lon)
+                if not low_lon <= lon <= high_lon:
+                    continue
+                utc = _utc(value)
+                venues.setdefault(venue, (lat, lon, ""))
+                users[user].append(Event(utc.timestamp(), venue, utc.astimezone(zone)))
+    else:
+        folder = root / ("raw_gowalla" if city.startswith("GOW") else "raw_weeplaces")
+        with (folder / "raw_POIs.txt").open(encoding="utf-8") as stream:
+            for venue, lat, lon, category, country in csv.reader(stream, delimiter="\t"):
+                if country != data["country_name"]:
+                    continue
+                lat, lon = float(lat), float(lon)
+                if low_lat <= lat <= high_lat and low_lon <= lon <= high_lon:
+                    venues.setdefault(venue, (lat, lon, category))
+        with (folder / "raw_Checkins.txt").open(encoding="utf-8") as stream:
+            for user, venue, timestamp, offset in csv.reader(stream, delimiter="\t"):
+                if venue not in venues:
+                    continue
+                utc = _utc(timestamp)
+                local = utc.astimezone(timezone(timedelta(minutes=float(offset))))
+                users[user].append(Event(utc.timestamp(), venue, local))
+    return venues, users
+
+
+def geohash(lat, lon):
+    """12 base32 characters mapped to STCCR's alphanumeric feature indices."""
+    bounds = [[-180.0, 180.0], [-90.0, 90.0]]
+    point = [lon, lat]
+    values = []
+    code = 0
+    for bit in range(60):
+        axis = bit % 2
+        lo, hi = bounds[axis]
+        mid = (lo + hi) / 2
+        upper = point[axis] >= mid
+        bounds[axis][int(not upper)] = mid
+        code = code * 2 + int(upper)
+        if bit % 5 == 4:
+            char = "0123456789bcdefghjkmnpqrstuvwxyz"[code]
+            values.append(int(char, 36))
+            code = 0
+    return values
+
+
+def _encode_categories(categories, model_name, batch_size):
+    """Encode each distinct nonempty category once using the final [CLS] state."""
+    if not categories:
+        raise ValueError("--bert-model requires nonempty venue category labels")
+    if batch_size <= 0:
+        raise ValueError("--bert-batch-size must be positive")
+    import torch
+
+    try:
+        from transformers import AutoModel, AutoTokenizer
+    except ImportError as exc:
+        raise ImportError("Install transformers and safetensors to use --bert-model") from exc
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=False)
+    if tokenizer.cls_token_id is None:
+        raise ValueError("--bert-model requires a tokenizer with a [CLS] token")
+    encoder = AutoModel.from_pretrained(model_name, trust_remote_code=False, use_safetensors=True)
+    encoder.eval()
+    chunks = []
+    with torch.inference_mode():
+        for start in range(0, len(categories), batch_size):
+            tokens = tokenizer(
+                categories[start : start + batch_size],
+                padding=True,
+                truncation=True,
+                max_length=min(512, encoder.config.max_position_embeddings),
+                return_tensors="pt",
+            )
+            if not torch.all(tokens["input_ids"][:, 0] == tokenizer.cls_token_id):
+                raise ValueError("Expected category text to start with [CLS]")
+            hidden = encoder(**tokens, return_dict=True).last_hidden_state
+            chunks.append(hidden[:, 0, :].float().cpu().numpy().copy())
+    return np.concatenate(chunks)
+
+
+def _friendship_edges(path, user_ids):
+    """Filter raw TSV edges before mapping to the same user indices as X_users."""
+    edges = set()
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if line.startswith("#") or not line.strip():
+                continue
+            fields = line.rstrip("\r\n").split("\t")
+            if len(fields) != 2:
+                raise ValueError(f"{path}:{number} expected two tab-separated user IDs")
+            source, target = (user_ids.get(key) for key in fields)
+            if source is not None and target is not None and source != target:
+                edges.add((source, target))
+    return np.asarray(sorted(edges), dtype=np.int64).reshape(-1, 2).T.copy()
+
+
+def _features(venues, ids, data, bert_model=None, bert_batch_size=32):
+    lat, lon, labels = zip(*(venues[v] for v in ids))
+    lat, lon = np.asarray(lat), np.asarray(lon)
+    categories = sorted(set(labels) - {""})
+    lookup = {key: i for i, key in enumerate(categories)}
+    indices = np.asarray([lookup.get(key, -1) for key in labels])
+    # Deterministic one-hot categories for raw TSV. Unknown/SNAP categories
+    # have no semantics and receive an explicitly zero-valued feature.
+    known = indices >= 0
+    if bert_model:
+        features = _encode_categories(categories, bert_model, bert_batch_size)
+        vectors = np.zeros((len(ids), features.shape[1]), dtype=np.float32)
+        vectors[known] = features[indices[known]]
+    else:
+        vectors = np.zeros((len(ids), max(1, len(categories))), dtype=np.float32)
+        vectors[known, indices[known]] = 1
+
+    def grid(values, bins):
+        positions = (values - values.min()) / max(np.ptp(values), 1e-8)
+        return np.minimum((positions * bins).astype(np.int64), bins - 1)
+
+    lat_n, lon_n = data.getint("latN"), data.getint("lngN")
+    meta = dict(
+        venue_cnt=len(ids),
+        category_cnt=len(categories),
+        feature_category=indices,
+        latN=lat_n,
+        lngN=lon_n,
+        feature_lat_ori=lat,
+        feature_lng_ori=lon,
+        feature_lat=grid(lat, lat_n),
+        feature_lng=grid(lon, lon_n),
+        feature_geohash=np.asarray([geohash(a, b) for a, b in zip(lat, lon)], dtype=np.uint8),
+    )
+    return meta, vectors
+
+
+def _columns(records, split):
+    """NumPy 1.24+ requires ragged arrays to be declared explicitly."""
+    columns = {}
+    for key in records[0]:
+        values = [record[key] for record in records]
+        if isinstance(values[0], np.ndarray):
+            column = np.empty(len(records), dtype=object)
+            column[:] = values
+        else:
+            column = np.asarray(values, dtype=np.int64)
+        columns[split + key] = column
+    return columns
+
+
+def prepare(data, root, gowalla=None, *, bert_model=None, bert_batch_size=32, friendships=None):
+    venues, users = _raw_data(root, data, gowalla)
+    print(f"Found {len(users)} users and {len(venues)} venues in the configured region", flush=True)
+    # Match the released preparation script's visit-count threshold.
+    counts = Counter(event.venue for events in users.values() for event in set(events))
+    threshold = data.getint("least_disuser_count")
+    keep = {venue for venue, count in counts.items() if count >= threshold}
+    sessions = []
+    user_ids = {}
+    for user in sorted(users):
+        events = [event for event in users[user] if event.venue in keep]
+        if len(set(events)) < data.getint("least_checkins_count"):
+            continue
+        rows = sessions_for_user(
+            events,
+            data.getint("max_merge_seconds_limit"),
+            data.getint("min_session_mins"),
+            data.getint("max_delta_mins"),
+        )
+        if len(rows) >= 3:
+            user_ids[user] = len(sessions)
+            sessions.append(rows)
+    if not sessions:
+        raise ValueError(
+            "No eligible users with 3 multi-event sessions. Check region and count thresholds."
+        )
+    used = {event.venue for rows in sessions for session in rows for event in session}
+    ids = {name: i for i, name in enumerate(sorted(used))}
+    edge_index = _friendship_edges(friendships, user_ids) if friendships is not None else None
+    meta, vectors = _features(venues, ids, data, bert_model, bert_batch_size)
+    meta["user_cnt"] = len(sessions)
+    records = defaultdict(list)
+    for user, rows in enumerate(sessions):
+        for split, row in samples(rows, user, ids, data.getint("max_his_period_days")):
+            records[split].append(row)
+
+    output = root / "new_datasets"
+    output.mkdir(parents=True, exist_ok=True)
+    name = (
+        "www_{dataset_name}_{max_his_period_days}H{max_merge_seconds_limit}M"
+        "{max_delta_mins}d{min_session_mins}s{least_disuser_count}P"
+        "{least_checkins_count}U.npz"
+    ).format_map(data)
+    if data.getboolean("split_save"):
+        for split, rows in records.items():
+            extra = meta if split == "test" else {}
+            np.savez_compressed(output / f"{split}_{name}", **_columns(rows, split), **extra)
+        np.savez_compressed(output / f"category_{name}", categories=vectors)
+    else:
+        for split, rows in records.items():
+            meta.update(_columns(rows, split))
+        np.savez_compressed(output / name, **meta, categories=vectors)
+    if edge_index is not None:
+        path = output / f"social_edges_{Path(name).stem}.npy"
+        np.save(path, edge_index, allow_pickle=False)
+        print(f"Saved {edge_index.shape[1]} directed friendship edges. Use --social-edges {path}")
+    print(
+        f"Saved {len(sessions)} users, {len(ids)} venues, {meta['category_cnt']} categories in {output}"
+    )
+    for split, rows in records.items():
+        count = sum(row["X_target_lengths"] for row in rows)
+        print(f"{split} {len(rows)} sessions, {count} targets")
+    return output / name
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    default = Path(__file__).parent / "prepare_config" / "prepare_gow_nyc.conf"
+    parser.add_argument("--config", type=Path, default=default)
+    parser.add_argument(
+        "--dataroot",
+        type=Path,
+        default=Path("../data"),
+        help="Input directory. Outputs go to its new_datasets subdirectory.",
+    )
+    parser.add_argument(
+        "--gowalla", type=Path, help="SNAP loc-gowalla_totalCheckins.txt[.gz] with no category features"
+    )
+    parser.add_argument(
+        "--bert-model",
+        help="Optional local BERT directory or Hugging Face model ID (safetensors). "
+        "Use [CLS] vectors for raw_POIs.txt categories. Default is one-hot.",
+    )
+    parser.add_argument("--bert-batch-size", type=int, default=32, help="Categories per encoder batch")
+    parser.add_argument(
+        "--friendships",
+        type=Path,
+        help="Optional TSV or gzip TSV of raw source and destination user IDs. "
+        "Write retained edges to a separate social_edges_*.npy file.",
+    )
+    args = parser.parse_args(argv)
+    config = configparser.ConfigParser()
+    with args.config.open(encoding="utf-8") as stream:
+        config.read_file(stream)
+    if args.gowalla and not config["Data"]["dataset_name"].startswith("GOW"):
+        parser.error("--gowalla requires a Gowalla configuration")
+    if args.gowalla and args.bert_model:
+        parser.error("SNAP Gowalla lacks category labels. Use --bert-model with raw_POIs.txt")
+    if args.bert_batch_size <= 0:
+        parser.error("--bert-batch-size must be positive")
+    return prepare(
+        config["Data"],
+        args.dataroot,
+        args.gowalla,
+        bert_model=args.bert_model,
+        bert_batch_size=args.bert_batch_size,
+        friendships=args.friendships,
+    )
+
 
 if __name__ == "__main__":
-
-    # read hyper-param settings
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default='./prepare_4square_nyc.conf', type=str, help="configuration file path")
-    parser.add_argument("--dataroot", default='../data/', type=str,
-                    help="data root directory")
-    args = parser.parse_args()
-    config = configparser.ConfigParser()
-    print('Read configuration file: %s' % (args.config), flush=True)
-    config.read(args.config)
-    data_config = config['Data']
-    data_root = args.dataroot
-    # Data config
-    city = data_config['dataset_name']
-    country_name = data_config['country_name']
-    x1 = float(data_config['x1'])
-    x2 = float(data_config['x2'])
-    y1 = float(data_config['y1'])
-    y2 = float(data_config['y2'])
-    max_his_period_days = int(data_config['max_his_period_days'])
-    max_merge_seconds_limit = int(data_config['max_merge_seconds_limit'])
-    max_delta_mins = int(data_config['max_delta_mins'])
-    min_session_mins = int(data_config['min_session_mins'])
-    least_disuser_count = int(data_config['least_disuser_count'])
-    least_checkins_count = int(data_config['least_checkins_count'])
-    latN = int(data_config['latN'])
-    lngN = int(data_config['lngN'])
-    gaussian_beta = int(data_config['gaussian_beta'])  
-    distance_theta = int(data_config['distance_theta']) 
-    split_save = bool(int(data_config['split_save']))
-    if 'debug' in data_config.keys():
-        debug = bool(int(data_config['debug']))
-    else:
-        debug = False
-    
-    # dataset
-    # filepath = os.path.join(data_root, 'raw_datasets')
-    if city == "GOW":
-        filepath = os.path.join(data_root, 'raw_gowalla')
-    elif city == "NYC" or city == "JKT":
-        filepath = os.path.join(data_root, 'raw_4square')
-    elif city == "BKC":
-        filepath = os.path.join(data_root, 'raw_bk')
-    elif city == "WEE":
-        filepath = os.path.join(data_root, 'raw_weeplaces')
-    else:
-        raise ValueError(f'Wrong city name: {city}')
-    print('file path:', filepath, flush=True)
-    if split_save:  #
-        save_filename = 'www_' + city + '_' + str(max_his_period_days) + 'H' + str(max_merge_seconds_limit) + 'M' + str(max_delta_mins) + 'd' + str(min_session_mins) + 's' + str(least_disuser_count) + 'P' + str(least_checkins_count) + 'U'
-        train_save_filename = os.path.join(data_root + 'new_datasets', 'train_' + save_filename + '.npz')
-        val_save_filename = os.path.join(data_root + 'new_datasets', 'val_' + save_filename + '.npz')
-        test_save_filename = os.path.join(data_root + 'new_datasets', 'test_' + save_filename + '.npz')
-        print('save_filename:', flush=True)
-        print(train_save_filename, flush=True)
-        print(val_save_filename, flush=True)
-        print(test_save_filename, flush=True)
-    else:
-        save_filename = 'www_' + city + '_' + str(max_his_period_days) + 'H' + str(max_merge_seconds_limit) + 'M' + str(max_delta_mins) + 'd' + str(min_session_mins) + 's' + str(least_disuser_count) + 'P' + str(least_checkins_count) + 'U'
-        save_file = os.path.join(data_root + 'new_datasets', save_filename + '.npz')
-        print('save_filename:', save_file, flush=True)
-
-    POIs = pd.read_csv(os.path.join(filepath, 'raw_POIs.txt'), sep='\t', header=None)
-    POIs.columns = ['venueId', 'latitude', 'longitude', 'category', 'Country']
-    POIs_in_Country = POIs[POIs['Country'] == country_name]
-    POIs_in_city = POIs_in_Country[(POIs_in_Country['latitude'] >= x1) & (POIs_in_Country['latitude'] <= x2) & (POIs_in_Country['longitude'] >= y1) & (POIs_in_Country['longitude'] <= y2)]
-    POIs_in_city = POIs_in_city.drop_duplicates()
-    POIs_in_city_set = set(POIs_in_city['venueId'].values)
-    print('there are totally %d POIs in %s, %s' % (len(POIs_in_city_set), country_name, city))
-
-    checkins = pd.read_csv(os.path.join(filepath, 'raw_Checkins.txt'), sep='\t', header=None)
-    checkins.columns = ['userId', 'venueId', 'utctimestamp', 'Timezone offset in minutes']
-    checkins = checkins[checkins['venueId'].isin(POIs_in_city_set)] 
-    if city == "GOW" or city == "BKC" or city == "WEE":
-        checkins['utcdatetime'] = checkins['utctimestamp'].apply(toDatetime_sy)
-    elif city == "NYC" or city == "JKT":
-        checkins['utcdatetime'] = checkins['utctimestamp'].apply(toDatetime)
-    else:
-        raise ValueError(f'Wrong city name: {city}')
-    checkins = checkins[checkins['utcdatetime'].notnull()].reset_index(drop=True)
-    print("checkins' length is " , len(checkins))
-    if debug:
-        checkins = checkins[:50000]
-
-    # local time
-    checkins['local time'] = checkins['utcdatetime'] + checkins['Timezone offset in minutes'].apply(toTimedelta)
-    checkins['local weekday'] = checkins['local time'].apply(lambda x: x.weekday())
-    checkins['local hour'] = checkins['local time'].apply(lambda x: x.hour)
-    checkins['local minute'] = checkins['local time'].apply(lambda x: x.minute)
-
-    # only several columns are useful
-    checkins = checkins[['userId', 'venueId', 'local time', 'local weekday', 'local hour', 'local minute']]
-    checkins = checkins.drop_duplicates()  
-
-    # user_checkins_map = checkins[['userId', 'venueId']].drop_duplicates() 
-    user_checkins_map = checkins[['userId', 'venueId']] 
-
-    venueId_visitedUserCount = user_checkins_map.groupby(['venueId']).count().iloc[:, [0]]
-    venueIds = venueId_visitedUserCount[venueId_visitedUserCount['userId'] >= least_disuser_count]
-    venueIds = set(venueIds.index.values)  # get location set
-    print('after filtering, %d locations are left.' % len(venueIds), flush=True)
-
-    venue_info = POIs_in_city[POIs_in_city['venueId'].isin(venueIds)]
-    venue_info = venue_info[['venueId', 'latitude', 'longitude', 'category']].drop_duplicates()
-    category_idx = {}
-    venueId_lidx = {}
-    venue_category = {}
-    venue_lat = {}
-    venue_lng = {}
-    venue_cnt = 0
-    category_cnt = 0
-
-    for vid, value in venue_info.groupby(['venueId']):
-        print(vid, '-->', venue_cnt, flush=True)
-        if(len(value) > 1):
-            print(value, flush=True)
-        venueId_lidx[vid] = venue_cnt
-
-        if value.iloc[0]['category'] not in category_idx: 
-            category_idx[value.iloc[0]['category']] = category_cnt
-            venue_category[venue_cnt] = category_cnt
-            category_cnt += 1
-        else:
-            venue_category[venue_cnt] = category_idx[value.iloc[0]['category']]
-        venue_lat[venue_cnt] = value['latitude'].mean()
-        venue_lng[venue_cnt] = value['longitude'].mean()
-        venue_cnt += 1
-    print('total category:', len(category_idx))
-
-    SS_distance, SS_proximity, SS_gaussian_distance = construct_spatial_matrix_accordingDistance(distance_theta, venue_cnt, venue_lng, venue_lat, gaussian_beta=gaussian_beta)
-
-    max_lat = max(venue_lat.values())
-    min_lat = min(venue_lat.values())
-    max_lng = max(venue_lng.values())
-    min_lng = min(venue_lng.values())
-
-    lats = []
-    lngs = []
-    for i in range(venue_cnt):
-        lats.append(venue_lat[i])
-        lngs.append(venue_lng[i])
-
-    venue_latidx = {}
-    venue_lngidx = {}
-    for i in range(venue_cnt):
-        eps = 1e-7
-        latidx = int((venue_lat[i]-min_lat)*latN/(max_lat - min_lat + eps)) 
-        lngidx = int((venue_lng[i]-min_lng)*lngN/(max_lng - min_lng + eps))
-        venue_latidx[i]= latidx if latidx < latN else (latN-1)
-        venue_lngidx[i]= lngidx if lngidx < lngN else (lngN-1)
-
-    feature_category = []
-    feature_lat = []
-    feature_lng = []
-    feature_lat_ori = []
-    feature_lng_ori = []
-    for i in range(venue_cnt):
-        feature_category.append(venue_category[i])
-        feature_lat.append(venue_latidx[i])
-        feature_lng.append(venue_lngidx[i])
-        feature_lat_ori.append(venue_lat[i])
-        feature_lng_ori.append(venue_lng[i])
-
-
-    checkins_invenueIds = checkins[checkins['venueId'].isin(venueIds)]
-    user_CheckinCount = checkins_invenueIds.groupby(['userId']).count().iloc[:, [0]]
-    userIds = user_CheckinCount[user_CheckinCount['venueId'] >= least_checkins_count]
-    userIds = set(userIds.index.values)  
-    print('after filtering, %d users are left.' % len(userIds), flush=True)
-
-    checkins_filter = checkins[checkins['userId'].isin(userIds) & checkins['venueId'].isin(venueIds)]
-    checkins_filter['timestamp'] = checkins_filter['local time'].apply(lambda x: x.timestamp()) 
-    checkins_filter['lid'] = checkins_filter['venueId'].apply(lambda x: venueId_lidx[x]) 
-    print('after filtering, %d check-ins points are left.' % len(checkins_filter), flush=True)
-    print("checkins_filter's columns: ", checkins_filter.columns, checkins_filter.dtypes)
-
-    sample_constructor = Sample(venueId_lidx, SS_distance=SS_distance, SS_gaussian_distance=SS_gaussian_distance, max_his_period_days=max_his_period_days, max_merge_seconds_limit=max_merge_seconds_limit, max_delta_mins=max_delta_mins, min_session_mins=min_session_mins)
-    
-    userId_checkins = checkins_filter.groupby('userId')
-
-    all_drops = []
-    all_drops_ratio = []
-    for userId, checkins in userId_checkins:
-        print('userId:', userId, flush=True)
-        uid = sample_constructor.user_cnt
-        print('uid:', uid, flush=True)
-        checkins = checkins.sort_values(by=['timestamp'])  
-        checkins = checkins.reset_index(drop=True)  
-        
-        tmp_len = len(checkins)
-        checkins, drops = sample_constructor.deal_cluster_sequence_for_each_user(checkins) 
-        all_drops.append(drops) 
-        all_drops_ratio.append(drops / tmp_len) 
-
-        total = len(checkins)
-        user_lidFreq = (checkins[:].groupby(['lid']).count()).iloc[:, [0]]/total
-        lid_visitFreq = venue_cnt * [0]
-        for index, row in user_lidFreq.iterrows(): 
-            lid_visitFreq[index] = row['userId']
-
-        flag = sample_constructor.construct_sample_seq2seq(checkins, uid)
-        if flag:
-            sample_constructor.userId2uid[userId] = uid
-            sample_constructor.user_cnt += 1
-            sample_constructor.user_lidfreq.append(lid_visitFreq)
-        else:
-            print("drop the checkin data of ", userId)
-
-    print("total drop events for each users: ", all_drops[:10], np.mean(all_drops), np.max(all_drops), np.min(all_drops), np.sum(all_drops))
-    print("total drop events ratio for each users: ", all_drops_ratio[:10], np.mean(all_drops_ratio), np.max(all_drops_ratio), np.min(all_drops_ratio))
-
-    print('total train sample cnt:', sample_constructor.trainX_sample_cnt, flush=True)
-    print('total validation sample cnt:', sample_constructor.valX_sample_cnt, flush=True)
-    print('total test sample cnt:', sample_constructor.testX_sample_cnt, flush=True)
-
-    print('sample example check: Train sample', flush=True)
-    print('trainX_target_lengths: ', sample_constructor.trainX_target_lengths[:5], flush=True)
-    print('trainX_arrival_times:', sample_constructor.trainX_arrival_times[:5], flush=True)
-    print('trainX_session_arrival_times:', sample_constructor.trainX_session_arrival_times[:5], flush=True)
-    print('trainX_local_weekdays:', sample_constructor.trainX_local_weekdays[:5], flush=True)
-    print('trainX_session_local_weekdays:', sample_constructor.trainX_session_local_weekdays[:5], flush=True)
-    print('trainX_local_hours:', sample_constructor.trainX_local_hours[:5], flush=True)
-    print('trainX_session_local_hours:', sample_constructor.trainX_session_local_hours[:5], flush=True)
-    print('trainX_local_mins:', sample_constructor.trainX_local_mins[:5], flush=True)
-    print('trainX_session_local_mins:', sample_constructor.trainX_session_local_mins[:5], flush=True)
-    print('trainX_delta_times:', sample_constructor.trainX_delta_times[:5], flush=True)
-    print('trainX_duration2first:', sample_constructor.trainX_duration2first[:5], flush=True)
-    print('trainX_session_delta_times:', sample_constructor.trainX_session_delta_times[:5], flush=True)
-    print('trainX_locations:', sample_constructor.trainX_locations[:5], flush=True)
-    print('trainX_session_locations:', sample_constructor.trainX_session_locations[:5], flush=True)
-    print('trainX_last_distances:', sample_constructor.trainX_last_distances[:5], flush=True)
-    print('trainX_users:', sample_constructor.trainX_users[:5], flush=True)
-    print('trainX_lengths:', sample_constructor.trainX_lengths[:5], flush=True)
-    print('trainX_session_lengths:', sample_constructor.trainX_session_lengths[:5], flush=True)
-    print('trainX_session_num:', sample_constructor.trainX_session_num[:5], flush=True)
-    print('trainY_arrival_times:', sample_constructor.trainY_arrival_times[:5], flush=True)
-    print('trainY_delta_times:', sample_constructor.trainY_delta_times[:5], flush=True)
-    print('trainY_locations:', sample_constructor.trainY_locations[:5], flush=True)
-
-    print('sample example check: Val sample', flush=True)
-    print('valX_target_lengths: ', sample_constructor.valX_target_lengths[:5], flush=True)
-    print('valX_arrival_times:', sample_constructor.valX_arrival_times[:5], flush=True)
-    print('valX_session_arrival_times:', sample_constructor.valX_session_arrival_times[:5], flush=True)
-    print('valX_local_weekdays:', sample_constructor.valX_local_weekdays[:5], flush=True)
-    print('valX_session_local_weekdays:', sample_constructor.valX_session_local_weekdays[:5], flush=True)
-    print('valX_local_hours:', sample_constructor.valX_local_hours[:5], flush=True)
-    print('valX_session_local_hours:', sample_constructor.valX_session_local_hours[:5], flush=True)
-    print('valX_local_mins:', sample_constructor.valX_local_mins[:5], flush=True)
-    print('valX_session_local_mins:', sample_constructor.valX_session_local_mins[:5], flush=True)
-    print('valX_delta_times:', sample_constructor.valX_delta_times[:5], flush=True)
-    print('valX_duration2first:', sample_constructor.valX_duration2first[:5], flush=True)
-    print('valX_session_delta_times:', sample_constructor.valX_session_delta_times[:5], flush=True)
-    print('valX_locations:', sample_constructor.valX_locations[:5], flush=True)
-    print('valX_session_locations:', sample_constructor.valX_session_locations[:5], flush=True)
-    print('valX_last_distances:', sample_constructor.valX_last_distances[:5], flush=True)
-    print('valX_users:', sample_constructor.valX_users[:5], flush=True)
-    print('valX_lengths:', sample_constructor.valX_lengths[:5], flush=True)
-    print('valX_session_lengths:', sample_constructor.valX_session_lengths[:5], flush=True)
-    print('valX_session_num:', sample_constructor.valX_session_num[:5], flush=True)
-    print('valY_arrival_times:', sample_constructor.valY_arrival_times[:5], flush=True)
-    print('valY_delta_times:', sample_constructor.valY_delta_times[:5], flush=True)
-    print('valY_locations:', sample_constructor.valY_locations[:5], flush=True)
-
-    print('sample example check: Test sample', flush=True)
-    print('testX_target_lengths: ', sample_constructor.testX_target_lengths[:5], flush=True)
-    print('testX_arrival_times:', sample_constructor.testX_arrival_times[:5], flush=True)
-    print('testX_session_arrival_times:', sample_constructor.testX_session_arrival_times[:5], flush=True)
-    print('testX_local_weekdays:', sample_constructor.testX_local_weekdays[:5], flush=True)
-    print('testX_session_local_weekdays:', sample_constructor.testX_session_local_weekdays[:5], flush=True)
-    print('testX_local_hours:', sample_constructor.testX_local_hours[:5], flush=True)
-    print('testX_session_local_hours:', sample_constructor.testX_session_local_hours[:5], flush=True)
-    print('testX_local_mins:', sample_constructor.testX_local_mins[:5], flush=True)
-    print('testX_session_local_mins:', sample_constructor.testX_session_local_mins[:5], flush=True)
-    print('testX_delta_times:', sample_constructor.testX_delta_times[:5], flush=True)
-    print('testX_duration2first:', sample_constructor.testX_duration2first[:5], flush=True)
-    print('testX_session_delta_times:', sample_constructor.testX_session_delta_times[:5], flush=True)
-    print('testX_locations:', sample_constructor.testX_locations[:5], flush=True)
-    print('testX_session_locations:', sample_constructor.testX_session_locations[:5], flush=True)
-    print('testX_last_distances:', sample_constructor.testX_last_distances[:5], flush=True)
-    print('testX_users:', sample_constructor.testX_users[:5], flush=True)
-    print('testX_lengths:', sample_constructor.testX_lengths[:5], flush=True)
-    print('testX_session_lengths:', sample_constructor.testX_session_lengths[:5], flush=True)
-    print('testX_session_num:', sample_constructor.testX_session_num[:5], flush=True)
-    print('testY_arrival_times:', sample_constructor.testY_arrival_times[:5], flush=True)
-    print('testY_delta_times:', sample_constructor.testY_delta_times[:5], flush=True)
-    print('testY_locations:', sample_constructor.testY_locations[:5], flush=True)
-
-    print('user_lidfreq:', sample_constructor.user_lidfreq[:5], flush=True)
-
-    if split_save:
-        print('save test data set ...')
-        np.savez_compressed(test_save_filename,
-                            testX_target_lengths=sample_constructor.testX_target_lengths,
-                            testX_arrival_times=sample_constructor.testX_arrival_times,
-                            testX_duration2first = sample_constructor.testX_duration2first,
-                            testX_session_arrival_times=sample_constructor.testX_session_arrival_times,
-                            testX_local_weekdays=sample_constructor.testX_local_weekdays,
-                            testX_session_local_weekdays=sample_constructor.testX_session_local_weekdays,
-                            testX_local_hours=sample_constructor.testX_local_hours,
-                            testX_session_local_hours=sample_constructor.testX_session_local_hours,
-                            testX_local_mins=sample_constructor.testX_local_mins,
-                            testX_session_local_mins=sample_constructor.testX_session_local_mins,
-                            testX_delta_times=sample_constructor.testX_delta_times,
-                            testX_session_delta_times=sample_constructor.testX_session_delta_times,
-                            testX_locations=sample_constructor.testX_locations,
-                            testX_session_locations=sample_constructor.testX_session_locations,
-                            testX_last_distances=sample_constructor.testX_last_distances,
-                            testX_users=sample_constructor.testX_users, testX_lengths=sample_constructor.testX_lengths,
-                            testX_session_lengths=sample_constructor.testX_session_lengths,
-                            testX_session_num=sample_constructor.testX_session_num,
-                            testY_arrival_times=sample_constructor.testY_arrival_times,
-                            testY_delta_times=sample_constructor.testY_delta_times,
-                            testY_locations=sample_constructor.testY_locations,
-
-                            us=sample_constructor.us, vs=sample_constructor.vs,
-
-                            feature_category=feature_category, feature_lat=feature_lat, feature_lng=feature_lng,
-                            feature_lat_ori=feature_lat_ori, feature_lng_ori=feature_lng_ori,
-
-                            latN=latN, lngN=lngN, category_cnt=category_cnt,
-
-                            user_cnt=sample_constructor.user_cnt, venue_cnt=sample_constructor.venue_cnt,
-
-                            SS_distance=sample_constructor.SS_distance, SS_guassian_distance=sample_constructor.SS_gaussian_distance
-                            )
-
-        print('save train data set ...')
-        np.savez_compressed(train_save_filename,
-                            trainX_target_lengths=sample_constructor.trainX_target_lengths,
-                            trainX_arrival_times=sample_constructor.trainX_arrival_times,
-                            trainX_duration2first=sample_constructor.trainX_duration2first,
-                            trainX_session_arrival_times=sample_constructor.trainX_session_arrival_times,
-                            trainX_local_weekdays=sample_constructor.trainX_local_weekdays,
-                            trainX_session_local_weekdays=sample_constructor.trainX_session_local_weekdays,
-                            trainX_local_hours=sample_constructor.trainX_local_hours,
-                            trainX_session_local_hours=sample_constructor.trainX_session_local_hours,
-                            trainX_local_mins=sample_constructor.trainX_local_mins,
-                            trainX_session_local_mins=sample_constructor.trainX_session_local_mins,
-                            trainX_delta_times=sample_constructor.trainX_delta_times,
-                            trainX_session_delta_times=sample_constructor.trainX_session_delta_times,
-                            trainX_locations=sample_constructor.trainX_locations,
-                            trainX_session_locations=sample_constructor.trainX_session_locations,
-                            trainX_last_distances=sample_constructor.trainX_last_distances,
-                            trainX_users=sample_constructor.trainX_users, trainX_lengths=sample_constructor.trainX_lengths,
-                            trainX_session_lengths=sample_constructor.trainX_session_lengths,
-                            trainX_session_num=sample_constructor.trainX_session_num,
-                            trainY_arrival_times=sample_constructor.trainY_arrival_times,
-                            trainY_delta_times=sample_constructor.trainY_delta_times,
-                            trainY_locations=sample_constructor.trainY_locations,
-                            user_lidfreq=sample_constructor.user_lidfreq)
-
-        print('save val data set ...')
-        np.savez_compressed(val_save_filename,
-                            valX_target_lengths=sample_constructor.valX_target_lengths,
-                            valX_arrival_times=sample_constructor.valX_arrival_times,
-                            valX_duration2first=sample_constructor.valX_duration2first,
-                            valX_session_arrival_times=sample_constructor.valX_session_arrival_times,
-                            valX_local_weekdays=sample_constructor.valX_local_weekdays,
-                            valX_session_local_weekdays=sample_constructor.valX_session_local_weekdays,
-                            valX_local_hours=sample_constructor.valX_local_hours,
-                            valX_session_local_hours=sample_constructor.valX_session_local_hours,
-                            valX_local_mins=sample_constructor.valX_local_mins,
-                            valX_session_local_mins=sample_constructor.valX_session_local_mins,
-                            valX_delta_times=sample_constructor.valX_delta_times,
-                            valX_session_delta_times=sample_constructor.valX_session_delta_times,
-                            valX_locations=sample_constructor.valX_locations,
-                            valX_session_locations=sample_constructor.valX_session_locations,
-                            valX_last_distances=sample_constructor.valX_last_distances,
-                            valX_users=sample_constructor.valX_users, valX_lengths=sample_constructor.valX_lengths,
-                            valX_session_lengths=sample_constructor.valX_session_lengths,
-                            valX_session_num=sample_constructor.valX_session_num,
-                            valY_arrival_times=sample_constructor.valY_arrival_times,
-                            valY_delta_times=sample_constructor.valY_delta_times,
-                            valY_locations=sample_constructor.valY_locations)
-    else:
-        np.savez_compressed(save_file, user_cnt=sample_constructor.user_cnt, venue_cnt=sample_constructor.venue_cnt,
-
-                            trainX_arrival_times=sample_constructor.trainX_arrival_times, trainX_duration2first=sample_constructor.trainX_duration2first, trainX_session_arrival_times=sample_constructor.trainX_session_arrival_times,
-                            trainX_local_weekdays=sample_constructor.trainX_local_weekdays,trainX_session_local_weekdays=sample_constructor.trainX_session_local_weekdays,
-                            trainX_local_hours=sample_constructor.trainX_local_hours, trainX_session_local_hours=sample_constructor.trainX_session_local_hours,
-                            trainX_local_mins=sample_constructor.trainX_local_mins, trainX_session_local_mins=sample_constructor.trainX_session_local_mins,
-                            trainX_delta_times=sample_constructor.trainX_delta_times, trainX_session_delta_times=sample_constructor.trainX_session_delta_times,
-                            trainX_locations=sample_constructor.trainX_locations, trainX_session_locations=sample_constructor.trainX_session_locations,
-                            trainX_last_distances=sample_constructor.trainX_last_distances,
-                            trainX_users=sample_constructor.trainX_users,
-                            trainX_lengths=sample_constructor.trainX_lengths,
-                            trainX_session_lengths=sample_constructor.trainX_session_lengths,
-                            trainX_session_num=sample_constructor.trainX_session_num,
-                            trainY_arrival_times=sample_constructor.trainY_arrival_times,
-                            trainY_delta_times=sample_constructor.trainY_delta_times,
-                            trainY_locations=sample_constructor.trainY_locations,
-                            trainX_target_lengths = sample_constructor.trainX_target_lengths,
-                            
-                            user_lidfreq=sample_constructor.user_lidfreq,
-
-                            valX_arrival_times=sample_constructor.valX_arrival_times,
-                            valX_duration2first=sample_constructor.valX_duration2first,
-                            valX_session_arrival_times=sample_constructor.valX_session_arrival_times,
-                            valX_local_weekdays=sample_constructor.valX_local_weekdays,
-                            valX_session_local_weekdays=sample_constructor.valX_session_local_weekdays,
-                            valX_local_hours=sample_constructor.valX_local_hours,
-                            valX_session_local_hours=sample_constructor.valX_session_local_hours,
-                            valX_local_mins=sample_constructor.valX_local_mins,
-                            valX_session_local_mins=sample_constructor.valX_session_local_mins,
-                            valX_delta_times=sample_constructor.valX_delta_times,
-                            valX_session_delta_times=sample_constructor.valX_session_delta_times,
-                            valX_locations=sample_constructor.valX_locations,
-                            valX_session_locations=sample_constructor.valX_session_locations,
-                            valX_last_distances=sample_constructor.valX_last_distances,
-                            valX_users=sample_constructor.valX_users,
-                            valX_lengths=sample_constructor.valX_lengths,
-                            valX_session_lengths=sample_constructor.valX_session_lengths,
-                            valX_session_num=sample_constructor.valX_session_num,
-                            valY_arrival_times=sample_constructor.valY_arrival_times,
-                            valY_delta_times=sample_constructor.valY_delta_times,
-                            valY_locations=sample_constructor.valY_locations,
-                            valX_target_lengths = sample_constructor.valX_target_lengths,
-
-                            testX_arrival_times=sample_constructor.testX_arrival_times,
-                            testX_duration2first=sample_constructor.testX_duration2first,
-                            testX_session_arrival_times=sample_constructor.testX_session_arrival_times,
-                            testX_local_weekdays=sample_constructor.testX_local_weekdays,
-                            testX_session_local_weekdays=sample_constructor.testX_session_local_weekdays,
-                            testX_local_hours=sample_constructor.testX_local_hours,
-                            testX_session_local_hours=sample_constructor.testX_session_local_hours,
-                            testX_local_mins=sample_constructor.testX_local_mins,
-                            testX_session_local_mins=sample_constructor.testX_session_local_mins,
-                            testX_delta_times=sample_constructor.testX_delta_times,
-                            testX_session_delta_times=sample_constructor.testX_session_delta_times,
-                            testX_locations=sample_constructor.testX_locations,
-                            testX_session_locations=sample_constructor.testX_session_locations,
-                            testX_last_distances=sample_constructor.testX_last_distances,
-                            testX_users=sample_constructor.testX_users,
-                            testX_lengths=sample_constructor.testX_lengths,
-                            testX_session_lengths=sample_constructor.testX_session_lengths,
-                            testX_session_num=sample_constructor.testX_session_num,
-                            testY_arrival_times=sample_constructor.testY_arrival_times,
-                            testY_delta_times=sample_constructor.testY_delta_times,
-                            testY_locations=sample_constructor.testY_locations,
-                            testX_target_lengths = sample_constructor.testX_target_lengths,
-            
-                            us=sample_constructor.us, vs=sample_constructor.vs,
-
-                            feature_category=feature_category, feature_lat=feature_lat, feature_lng=feature_lng, feature_lat_ori=feature_lat_ori, feature_lng_ori=feature_lng_ori,
-
-                            latN=latN, lngN=lngN, category_cnt=category_cnt, SS_distance=sample_constructor.SS_distance, SS_guassian_distance=sample_constructor.SS_gaussian_distance)
-
-
+    main()

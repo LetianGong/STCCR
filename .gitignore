@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+STCCR_data/
+experiments/
+*.params
+*.npz
+*.npy
+*.pth
+*.pt
+*.jsonl
