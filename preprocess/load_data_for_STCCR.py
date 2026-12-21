@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from preprocess.common import SessionDataset, SPLITS, archives, pad, spatial_features
+from preprocess.common import SessionDataset, SPLITS, archives, observed_clock, pad, spatial_features
 
 
 def tid_list_48(tm):
@@ -22,14 +22,8 @@ class SessionBasedSequenceDataset(SessionDataset):
             self.X_all_geohash = loader[split + "X_geohash"]
         else:
             self.X_all_geohash = [feature_geohash[row] for row in self.X_locations]
-        if split + "X_local_weekdays" in loader and split + "X_local_hours" in loader:
-            weekdays = loader[split + "X_local_weekdays"]
-            hours = loader[split + "X_local_hours"]
-            self.X_all_tim = [
-                np.asarray(h, dtype=np.int64) + 24 * (np.asarray(w) >= 5)
-                for h, w in zip(hours, weekdays)
-            ]
-        else:
+        self.X_all_tim = observed_clock(loader, split, self.X_lengths)
+        if self.X_all_tim is None:
             self.X_all_tim = [[tid_list_48(t) for t in row] for row in loader[split + "X_arrival_times"]]
         if len(self.X_all_tim) != len(self) or len(self.X_all_geohash) != len(self):
             raise ValueError(f"Inconsistent number of {split} spatial and temporal sequences")
@@ -107,6 +101,8 @@ def collate_session_based(batch):
     geohashes = [
         np.asarray(dataset.X_all_geohash[i][:n], dtype=np.float32) for i, n in zip(ids, lengths)
     ]
+    if any(row.shape != (n, 12) or not np.isfinite(row).all() for row, n in zip(geohashes, lengths)):
+        raise ValueError("Expected 12 finite geohash digits for every observed check-in")
     return session_Batch(
         X_all_loc=pad([dataset.X_locations[i] for i in ids], device, torch.long),
         X_all_tim=pad(times, device, torch.long),

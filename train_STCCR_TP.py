@@ -9,18 +9,30 @@ def main(argv=None):
     args, config, name, device, nni = read_options("STCCR_gow_nyc_TP.conf", argv, time_prediction=True)
     training, encoder, decoder = config["Training"], config["Encoder"], config["DecoderT"]
     interval = encoder.getint("time_interval_minutes")
-    datasets = load_data_for_STCCR_TP(
-        name,
-        args.dataroot,
-        config["Data"].getboolean("split_save"),
-        interval,
-        localGPU=device,
-        load_distances=False,
-    )[:3]
+    split = config["Data"].getboolean("split_save")
+    collate = collate_session_based
+    categories = None
+    if args.paper:
+        from paper_protocol import collate_time, normalize_history
+        from preprocess.load_data_for_STCCR import load_dataset_for_STCCR
+        loaded = load_dataset_for_STCCR(name, args.dataroot, split, device)
+        datasets, categories, collate = loaded[:3], loaded[-1], collate_time
+        normalize_history(datasets)
+    else:
+        datasets = load_data_for_STCCR_TP(
+            name, args.dataroot, split, interval, localGPU=device, load_distances=False
+        )[:3]
     train = datasets[0]
     mean, std = train.get_tau_log_mean_std_Y()
     user_size = encoder.getint("uid_emb_size")
     settings = STCCR_TP_ModelConfig(
+        paper_mode=args.paper,
+        # The released targets are within-session intervals. Longer gaps
+        # start a new session and can still occur in the observed history.
+        max_delta_mins=config["Data"].getfloat("min_session_mins" if args.paper else "max_delta_mins"),
+        category_vector=categories,
+        category_size=encoder.getint("category_size", 128),
+        geohash_size=encoder.getint("geohash_size", 128),
         loc_num=train.venue_cnt,
         loc_emb_size=encoder.getint("loc_emb_size"),
         uid_size=train.user_cnt,
@@ -49,7 +61,7 @@ def main(argv=None):
         cluster_weight=training.getfloat("cluster_weight", 1.0),
     )
     return run(
-        STCCR_TP(settings), "TP", datasets, collate_session_based, args, config, name, device, nni
+        STCCR_TP(settings), "TP", datasets, collate, args, config, name, device, nni
     )
 
 

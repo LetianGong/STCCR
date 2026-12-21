@@ -1,5 +1,7 @@
 """STCCR for location prediction and trajectory–user linking."""
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -19,7 +21,7 @@ class STCCR_ModelConfig(DotDict):
                  category_vector=None, rnn_type='GRU', num_layers=3, k=8, momentum=0.95,
                  temperature=0.1, theta=0.18, n_components=4, hypernet_hidden_sizes=None,
                  max_delta_mins=1440, downstream='POI', dropout_spatial=0.3,
-                 epsilon=0.05, cluster_weight=1.0):
+                 epsilon=0.05, cluster_weight=1.0, paper_mode=False):
         # Retain the legacy configuration fields for existing training scripts.
         super().__init__({k: v for k, v in locals().items() if k not in ('self', '__class__')})
         self.decoder_input_size = user_emb_size + hidden_size * 2
@@ -48,48 +50,39 @@ class STCCR(ContrastiveModel):
         self.loc_size = config.loc_size
         self.user_size = config.uid_size
         self.hidden_size = config.hidden_size
-        self.rnn_type = config.rnn_type
+        self.paper_mode = config.paper_mode
+        self.rnn_type = "BiGRU" if self.paper_mode else config.rnn_type
         self.num_layers = config.num_layers
         self.emb_loc = nn.Embedding(self.loc_size, config.loc_emb_size)
-        self.emb_tim = nn.Embedding(config.tim_size, config.tim_emb_size)
+        self.emb_tim = nn.Embedding(48 if self.paper_mode else config.tim_size, config.tim_emb_size)
         self.emb_user = nn.Embedding(self.user_size, config.user_emb_size)
 
-        # Fixed BERT features belong to the dataset, not to the checkpoint.
-        # Accept either [venue, 768] or the original [venue, 1, 768].
-        if config.category_vector is None:
-            raise ValueError("category_vector must contain one feature vector per venue")
-        categories = torch.as_tensor(config.category_vector, dtype=torch.float32).detach()
-        if categories.ndim == 3 and categories.shape[1] == 1:
-            categories = categories[:, 0]
-        if categories.ndim != 2 or len(categories) < self.loc_size:
-            raise ValueError("category_vector must have shape [venues, features]")
-        self.register_buffer("category_vector", categories, persistent=False)
-        self.category_dense = nn.Linear(categories.shape[1], config.category_size)
-        self.geohash_dense = nn.Linear(12, config.geohash_size)
-
-        self.rnn_input_size = config.loc_emb_size + config.geohash_size + config.category_size
+        self.rnn_input_size = self.init_venue_features(config, self.loc_size)
         self.spatial_encoder = make_encoder(self.rnn_type, self.rnn_input_size,
                                             self.hidden_size, self.num_layers)
         self.temporal_encoder = make_encoder(self.rnn_type, config.tim_emb_size + 1,
                                              self.hidden_size, self.num_layers)
         self.bi = 2 if self.spatial_encoder.bidirectional else 1
         size = self.hidden_size * self.bi
+        width = 512 if self.paper_mode else 2048
         self.projection_head = nn.Sequential(
-            nn.Linear(size, 2048), nn.BatchNorm1d(2048), nn.ReLU(inplace=True),
-            nn.Linear(2048, self.hidden_size),
+            nn.Linear(size, width), nn.BatchNorm1d(width), nn.ReLU(inplace=True),
+            nn.Linear(width, self.hidden_size),
         )
         user_size = config.user_emb_size if self.downstream == "POI" else 0
         classes = self.loc_size if self.downstream == "POI" else self.user_size
         self.dense = nn.Linear(size * 2 + user_size, classes)
+        self.tul_pool = None
         self.init_contrastive(config, size, user_size, config.dropout_spatial)
-        self.retrieval = RetrievalHead(self.user_size, self.loc_size, config.loc_emb_size, self.downstream)
+        if not self.paper_mode:
+            self.retrieval = RetrievalHead(self.user_size, self.loc_size, config.loc_emb_size, self.downstream)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # An adjustment chosen on another checkpoint is no longer applicable.
         self.history_prior = None
         self.history_weight = 0.0
         branch = prefix + "retrieval."
-        if not any(key.startswith(branch) for key in state_dict):
+        if not self.paper_mode and not any(key.startswith(branch) for key in state_dict):
             # Only migrate a completely absent branch. A partial modern
             # checkpoint must still fail strict loading.
             self.retrieval.reset_parameters()
@@ -99,28 +92,48 @@ class STCCR(ContrastiveModel):
     def project_spatial(self, features):
         return self.projection_head(features)
 
+    def enable_tul_pool(self):
+        """Add a linear readout of observed venue frequencies to the TUL head."""
+        if not self.paper_mode or self.downstream != "TUL":
+            raise ValueError("The pooled venue readout requires the publication TUL encoder")
+        if self.tul_pool is None:
+            # Keep both variants on the same pretraining and shuffle RNG stream.
+            with torch.random.fork_rng(devices=[]):
+                layer = nn.Linear(self.emb_loc.embedding_dim, self.user_size, bias=False)
+                nn.init.xavier_uniform_(layer.weight)
+                self.tul_pool = layer.to(self.dense.weight)
+
+    @staticmethod
+    def pooled_venues(venues, lengths):
+        # Venue 0 is a real place. Only the valid length determines padding.
+        step = torch.arange(venues.shape[1], device=venues.device)
+        mask = step < lengths.to(venues.device)[:, None]
+        pooled = (venues * mask.unsqueeze(-1)).sum(1)
+        # Normalizing the sum gives the direction of the visit-weighted mean.
+        return F.normalize(pooled, dim=-1, eps=1e-6) * math.sqrt(pooled.shape[-1])
+
     def forward(self, batch, mode='test', cont_conf=None, downstream=None, queue=None,
                 use_the_queue=False, return_ranks=False, skip_ranking=False, return_logits=False):
         if downstream is not None and downstream != self.downstream:
             raise ValueError("downstream must match the configured prediction head")
         loc = batch.X_all_loc
         predict_poi = self.downstream == "POI"
-        counts = batch.target_lengths if predict_poi else [1] * len(loc)
+        # Task-free pretraining has one anchor per observed sequence (§3.2).
+        per_target = predict_poi and not (self.paper_mode and mode == "pretrain")
+        counts = batch.target_lengths if per_target else [1] * len(loc)
         layout = TargetLayout(batch.X_lengths, counts, loc)
 
-        category = self.category_dense(F.embedding(loc, self.category_vector))
-        geohash = self.geohash_dense(batch.X_all_geohash)
         venues = self.emb_loc(loc)
-        spatial_features = torch.cat([venues, geohash, category], dim=-1)
+        spatial_features = self.venue_features(loc, venues, batch.X_all_geohash)
         # X_tau contains the observed gap ending at each input check-in.
         # The gap to the next (target) check-in must never enter the encoder.
         times = self.emb_tim(batch.X_all_tim)
         gaps = batch.X_tau[:, :loc.shape[1]].to(times)
         temporal_features = torch.cat((gaps.unsqueeze(-1), times), dim=-1)
-        packed_space = layout.pack(spatial_features, self.spatial_encoder)
-        packed_time = layout.pack(temporal_features, self.temporal_encoder)
-        spatial = layout.encode(self.spatial_encoder, packed_space)
-        temporal = layout.encode(self.temporal_encoder, packed_time)
+        spatial, temporal, packed_time = self.encode_views(
+            layout, spatial_features, temporal_features, self.spatial_encoder,
+            contrast=mode == "pretrain" or (mode == "train" and cont_conf is not None and any(cont_conf)),
+        )
 
         features = [spatial, temporal]
         users = None
@@ -133,13 +146,16 @@ class STCCR(ContrastiveModel):
                                  queue, use_the_queue), queue
         # TUL never receives the label user ID as input, even for contrast.
         logits = self.dense(torch.cat(features, dim=1))
-        if predict_poi:
-            last = venues[layout.rows, layout.steps]
-            residual = self.retrieval.predict(loc, batch.X_users, layout, last)
-        else:
-            residual = self.retrieval.link(loc, layout.lengths.to(loc.device))
-        logits = logits + residual
-        if not self.training and self.history_prior is not None:
+        if self.tul_pool is not None:
+            logits = logits + self.tul_pool(self.pooled_venues(venues, layout.lengths))
+        if not self.paper_mode:
+            if predict_poi:
+                last = venues[layout.rows, layout.steps]
+                residual = self.retrieval.predict(loc, batch.X_users, layout, last)
+            else:
+                residual = self.retrieval.link(loc, layout.lengths.to(loc.device))
+            logits = logits + residual
+        if not self.paper_mode and not self.training and self.history_prior is not None:
             logits = logits + self.history_weight * self.history_prior(batch)
         labels = batch.Y_location if predict_poi else batch.X_users
         loss = F.cross_entropy(logits, labels)

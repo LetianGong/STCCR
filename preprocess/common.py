@@ -55,6 +55,26 @@ def pad(rows, device, dtype):
     return pad_sequence(tensors, batch_first=True).to(device)
 
 
+def observed_clock(loader, split, lengths):
+    """Encode observed local hours only. Padding can differ between the two arrays."""
+    if split + "X_local_hours" not in loader or split + "X_local_weekdays" not in loader:
+        return None
+    hours = loader[split + "X_local_hours"]
+    weekdays = loader[split + "X_local_weekdays"]
+    if len(hours) != len(lengths) or len(weekdays) != len(lengths):
+        raise ValueError(f"Inconsistent number of {split} time sequences")
+    result = []
+    for i, n in enumerate(lengths):
+        h = np.asarray(hours[i][:n], dtype=np.int64)
+        w = np.asarray(weekdays[i][:n], dtype=np.int64)
+        if h.shape != (n,) or w.shape != (n,):
+            raise ValueError(f"Missing observed time in {split} row {i}")
+        if h.min() < 0 or h.max() >= 24 or w.min() < 0 or w.max() >= 7:
+            raise ValueError(f"Invalid local hour or weekday in {split} row {i}")
+        result.append(h + 24 * (w >= 5))
+    return result
+
+
 class SessionDataset(Dataset):
     """Common data for POI, TUL and TP. Location ID zero is a valid check-in."""
 

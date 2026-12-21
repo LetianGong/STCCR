@@ -170,6 +170,10 @@ def _evaluate_classification(
             ranks = (first + 1).float().masked_fill(~valid, torch.inf)
         if ranks.numel() != target.numel():
             raise ValueError("Expected one rank per target")
+        # MPS cannot aggregate in float64. Only move the reduced rankings and
+        # scalar loss, keeping the potentially large vocabulary scores on MPS.
+        if ranks.device.type == "mps":
+            ranks, loss = ranks.cpu(), loss.cpu()
         count += ranks.numel()
         loss_sum = loss_sum + loss.double() * ranks.numel()
         hit_sum = hit_sum + (ranks[:, None] <= torch.arange(1, 21, device=ranks.device)).sum(0)
@@ -204,21 +208,34 @@ def get_s_baselines_total_loss_s_for_STCCR_RNN(loader, model, save_filename=None
 
 
 @torch.no_grad()
-def _evaluate_time(loader, model, save_filename, params_path, *, legacy=False, return_tensor=False):
+def _evaluate_time(loader, model, save_filename, params_path, *, legacy=False, return_tensor=False,
+                   return_nll=False):
     """Return minute MAE, per-event relative error, RMSE and mean supervised loss."""
     model.eval()
     targets, predictions = [], []
     count = 0
     totals = 0
+    nll_sum = 0
     for batch in loader:
         if legacy:
             loss, mean = model(batch)
             truth = get_final(batch.Y_tau.cpu().numpy())
         else:
             kwargs = {"return_tensor": True} if return_tensor else {}
-            loss, mean, _, truth = model(
+            if return_nll:
+                kwargs["return_nll"] = True
+            loss, mean, _, truth, *extra = model(
                 batch, cont_conf=[0] * 4, downstream="TP", mode="test", queue=None, **kwargs
             )
+            if return_nll:
+                nll, = extra
+                if nll.numel() != mean.numel():
+                    raise ValueError("Expected one log density per interval")
+                if nll.device.type == "mps":
+                    nll = nll.cpu()
+                nll_sum = nll_sum + nll.double().sum()
+        if mean.device.type == "mps":
+            mean, loss = mean.cpu(), loss.cpu()
         truth = torch.as_tensor(truth, device=mean.device).reshape(-1)
         mean = mean.reshape(-1)
         if truth.shape != mean.shape:
@@ -228,7 +245,9 @@ def _evaluate_time(loader, model, save_filename, params_path, *, legacy=False, r
         totals = totals + torch.stack(
             [
                 error.sum(),
-                (error / truth.abs().clamp_min(1)).sum(),
+                # Official TP splits include positive sub-minute targets.
+                # Keep the older one-minute floor for legacy evaluations.
+                (error / truth.abs().clamp_min(0.01 if return_nll else 1.)).sum(),
                 error.square().sum(),
                 loss.double().mean() * error.numel(),
             ]
@@ -243,7 +262,8 @@ def _evaluate_time(loader, model, save_filename, params_path, *, legacy=False, r
             params_path, save_filename, ground_truth_Y_tau=targets, predicted_Y_tau=predictions
         )
     mae, mape, mse, loss = (totals / count).tolist()
-    return mae, mape, math.sqrt(mse), loss
+    result = mae, mape, math.sqrt(mse), loss
+    return (*result, (nll_sum / count).item()) if return_nll else result
 
 
 def get_t_for_STCCR_TP(
@@ -261,9 +281,11 @@ def get_t_for_STCCR_TP_adv(
     use_nni=False,
     *,
     return_tensor=False,
+    return_nll=False,
 ):
     return _evaluate_time(
-        loader, model, None if use_nni else save_filename, params_path, return_tensor=return_tensor
+        loader, model, None if use_nni else save_filename, params_path,
+        return_tensor=return_tensor, return_nll=return_nll
     )
 
 

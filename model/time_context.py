@@ -92,6 +92,7 @@ def fit_mixture_residual(model, train_loader, val_loader, steps=12):
     train = _examples(model, train_loader)
     val = _examples(model, val_loader)
     device = model.scale_init.device
+    metric_device = torch.device("cpu") if device.type == "mps" else device
     head = model.rhythm
 
     def predict(x, base):
@@ -110,11 +111,12 @@ def fit_mixture_residual(model, train_loader, val_loader, steps=12):
         optimizer = torch.optim.Adam(head.parameters(), lr=0.003)
         for step in range(steps):
             for x, base, target in zip(*(a.split(4096) for a in train)):
-                errors = _errors(predict(x, base).double(), target.to(device).double())
+                pred = predict(x, base).to(metric_device)
+                errors = _errors(pred.double(), target.to(metric_device).double())
                 if objective == "log":
                     loss = errors[3]
                 else:
-                    unit = model.shift_init.exp().clamp_min(1.)
+                    unit = model.shift_init.exp().clamp_min(1.).to(metric_device)
                     loss = (errors[0] + errors[1]) / unit + 0.1 * errors[2]
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
