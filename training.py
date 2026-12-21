@@ -25,6 +25,10 @@ def read_options(default_config, argv=None, *, time_prediction=False):
     parser.add_argument("--social-edges", type=Path,
                         help="Optional [2, E] .npy friendships in internal user IDs for POI or TP")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--paper", action="store_true",
+                        help="Use the publication model, Table 4 settings and two-stage training")
+    parser.add_argument("--smoke", action="store_true",
+                        help="Paper pipeline check on 64/16/16 sessions and one epoch per stage")
     parser.add_argument("--epochs", type=int, help="Override max_epochs")
     parser.add_argument(
         "--pretrain-epochs",
@@ -46,9 +50,21 @@ def read_options(default_config, argv=None, *, time_prediction=False):
         parser.add_argument("--tul-session-only", action="store_true",
                             help="Remove historical sessions from TUL training and queries")
     args = parser.parse_args(argv)
+    if args.paper and args.batch_size is not None and args.batch_size < 2:
+        parser.error("Contrastive pretraining needs a batch size of at least two")
+    if args.smoke and (not args.paper or args.epochs is not None or args.pretrain_epochs is not None):
+        parser.error("--smoke requires --paper and sets both stage lengths")
+    if args.smoke:
+        args.epochs = args.pretrain_epochs = 1
+        args.batch_size = args.batch_size or 8
     config = configparser.ConfigParser()
     with args.config.open(encoding="utf-8") as stream:
         config.read_file(stream)
+    if args.paper:
+        from paper_protocol import configure
+        if args.calibrate or getattr(args, "decoder", None) == "MAE":
+            parser.error("--paper requires uncalibrated predictions and LogNormMix for TP")
+        configure(config, time_prediction)
     training = config["Training"]
     nni = None
     if training.getboolean("use_nni", False):
@@ -115,10 +131,14 @@ def _save_checkpoint(model, path):
 
 def _evaluate(model, loader, task, save_filename=None, params_path=None):
     if task == "TP":
-        mae, mape, rmse, loss = get_t_for_STCCR_TP_adv(
-            loader, model, save_filename, params_path, return_tensor=True
+        mae, mape, rmse, loss, *extra = get_t_for_STCCR_TP_adv(
+            loader, model, save_filename, params_path, return_tensor=True,
+            return_nll=getattr(model, "paper_mode", False)
         )
-        return dict(loss=loss, mae=mae, rmse=rmse, mape=mape)
+        values = dict(loss=loss, mae=mae, rmse=rmse, mape=mape)
+        if extra:
+            values["nll_nats"] = extra[0]
+        return values
     loss, hits, mrr = get_s_baselines_total_loss_s_for_STCCR_DOWN(
         loader, model, task, save_filename, params_path, return_ranks=True
     )
@@ -150,7 +170,9 @@ def _train_epoch(model, loader, task, optimizer, weights, queue, pretrain):
         optimizer.step()
         if temporal:
             model.update_momentum()
-        if task == "TP":
+        if pretrain and getattr(model, "paper_mode", False):
+            size = len(batch.X_tau)
+        elif task == "TP":
             size = int(batch.target_lengths.sum())
         else:
             size = (batch.X_users if task == "TUL" else batch.Y_location).numel()
@@ -162,6 +184,7 @@ def _train_epoch(model, loader, task, optimizer, weights, queue, pretrain):
 
 
 def _train(model, train_loader, val_loader, task, training, options, checkpoint, nni):
+    paper = getattr(model, "paper_mode", False)
     epochs = training.getint("max_epochs")
     pretrain_epochs = training.getint("pretrain_epochs", 0)
     patience = training.getint("patience")
@@ -179,22 +202,30 @@ def _train(model, train_loader, val_loader, task, training, options, checkpoint,
     if pretrain_epochs:
         if not sum(weights):
             raise ValueError("Pretraining requires adv=1 and at least one positive contrastive weight")
-        weights = [w / sum(weights) for w in weights]
+        weights = [1., 1., 1.] if paper else [w / sum(weights) for w in weights]
+    elif paper:
+        weights = [0.] * 3
 
     queue_length = options.getint("queue_length", 0)
     queue = None
     trainable = [p for p in model.parameters() if p.requires_grad]
     best_score, best_epoch = None, -1
+    best_pretrain, stale = math.inf, 0
+    pretrain_path = checkpoint.with_name(checkpoint.name + ".pretrain.params")
     # Negative indices are pretraining. Start Adam from scratch at fine-tuning.
     for epoch in range(-pretrain_epochs, epochs):
+        if epoch < 0 and paper and patience and stale >= patience:
+            continue
         if epoch in (-pretrain_epochs, 0):
             optimizer = torch.optim.Adam(
                 trainable,
                 weight_decay=training.getfloat("regularization"),
                 lr=training.getfloat("learning_rate"),
-                amsgrad=True,
+                amsgrad=not paper,
             )
         if epoch == 0 and pretrain_epochs:
+            if paper:
+                model.load_state_dict(torch.load(pretrain_path, map_location="cpu", weights_only=True))
             queue = None
             weights = [0.0] * 3
         if (
@@ -208,6 +239,17 @@ def _train(model, train_loader, val_loader, task, training, options, checkpoint,
         if not math.isfinite(train_loss):
             raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
         if epoch < 0:
+            if paper:
+                from model.pretraining import validation_contrast
+                score = validation_contrast(model, val_loader, task, queue)
+                if not math.isfinite(score):
+                    raise FloatingPointError("Non-finite validation contrast")
+                print(f"Pretrain validation contrast={score:.6f}", flush=True)
+                if score < best_pretrain:
+                    _save_checkpoint(model, pretrain_path)
+                    best_pretrain, stale = score, 0
+                else:
+                    stale += 1
             if (epoch + pretrain_epochs) % display_step == 0:
                 print(f"Pretrain epoch {epoch + pretrain_epochs}, loss={train_loss:.6f}", flush=True)
             continue
@@ -237,6 +279,15 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
     training = config["Training"]
     options = training if task == "TP" else config["Model"]
     directory = args.output_dir / name / ("STCCR_" + task)
+    if getattr(args, "paper", False):
+        directory = directory / "paper" / f"seed-{args.seed}"
+    if getattr(args, "smoke", False):
+        from torch.utils.data import Subset
+        directory /= "smoke"
+        rng = np.random.default_rng(args.seed)
+        datasets = [Subset(d, rng.permutation(len(d))[:size].tolist())
+                    for d, size in zip(datasets, (64, 16, 16))]
+        print("Smoke run only. Do not compare to paper results.", flush=True)
     if getattr(args, "tul_session_only", False):
         directory /= "current_session"
     if nni is not None:
@@ -258,7 +309,7 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
 
     evaluation = {key: loader(key, data) for key, data in zip(splits, datasets)}
     if training["mode"] == "train":
-        staged = task == "TP" and model.decoder_name == "LogNormMix"
+        staged = task == "TP" and model.decoder_name == "LogNormMix" and not model.paper_mode
         if staged:
             steps = config["DecoderT"].getint("rhythm_steps", 12)
             if steps < 0:
@@ -273,7 +324,8 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
             model.rhythm.requires_grad_(True)
             if fit_mixture_residual(model, evaluation["train"], evaluation["val"], steps):
                 _save_checkpoint(model, checkpoint)
-    elif args.checkpoint is None and not checkpoint.exists() and task != "TP" and not args.tul_session_only:
+    elif (args.checkpoint is None and not checkpoint.exists() and task != "TP"
+          and not args.tul_session_only and not args.paper):
         legacy = args.output_dir / name / "STCCR" / "best.params"
         if legacy.exists():
             checkpoint = legacy

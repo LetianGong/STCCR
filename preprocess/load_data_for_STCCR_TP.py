@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from preprocess.common import SessionDataset, SPLITS, archives, pad, spatial_features
+from preprocess.common import SessionDataset, SPLITS, archives, observed_clock, pad, spatial_features
 
 
 def _build_graphs(
@@ -61,19 +61,7 @@ class SessionBasedSequenceDataset(SessionDataset):
 
     def __init__(self, split, loader, device, user_cnt, venue_cnt):
         super().__init__(split, loader, device, user_cnt, venue_cnt)
-        self.X_all_tim = None
-        if split + "X_local_hours" in loader and split + "X_local_weekdays" in loader:
-            hours = loader[split + "X_local_hours"]
-            weekdays = loader[split + "X_local_weekdays"]
-            if len(hours) != len(self) or len(weekdays) != len(self):
-                raise ValueError(f"Inconsistent number of {split} time sequences")
-            self.X_all_tim = []
-            for i, n in enumerate(self.X_lengths):
-                if min(len(hours[i]), len(weekdays[i])) < n:
-                    raise ValueError(f"Missing observed time in {split} row {i}")
-                self.X_all_tim.append(
-                    np.asarray(hours[i][:n], dtype=np.int64) + 24 * (np.asarray(weekdays[i][:n]) >= 5)
-                )
+        self.X_all_tim = observed_clock(loader, split, self.X_lengths)
 
 
 def load_data_for_STCCR_TP(

@@ -1,0 +1,74 @@
+[
+  {
+    "name": "category_www_GOW_NYC_120H10800M1440d120s50P10U.npz",
+    "id": "1-qGsGg2d59xTjiNzEHV4p5iWgzbPp7Hm",
+    "bytes": 17211920,
+    "sha256": "7782fff1feba8080ea40ae7892593d1fe8905be0d7a87b5ab90fe8b8f91181b0"
+  },
+  {
+    "name": "category_www_GOW_TKY_120H10800M1440d120s10P10U.npz",
+    "id": "17sKlh2advfqnJtDAiHGjoMfa8hdE-_MD",
+    "bytes": 100550031,
+    "sha256": "05f4cb4fb4d0f8ac2a700415f9862461d5bfd5f8de4b8494f1c12dca1b3cb788"
+  },
+  {
+    "name": "category_www_WEE_30H3600M1440d120s10P10U.npz",
+    "id": "1IEB2syb91XpEDD7Q1kXkIp1YPKxHlhHf",
+    "bytes": 17749056,
+    "sha256": "50a62caa8ab0bcfba255c07f52b8bdfd4ec42fb87bb621ecdf8ff594ec314f2a"
+  },
+  {
+    "name": "test_www_GOW_NYC_120H10800M1440d120s50P10U.npz",
+    "id": "1wcVvhiUgPInUKTuGU74dMGdTJWLGbWel",
+    "bytes": 76378450,
+    "sha256": "f3ab8cbe5de0857ff6c298d1b5d3a13d2f13c1db74095f6d37a8c9ec8535433e"
+  },
+  {
+    "name": "test_www_GOW_TKY_120H10800M1440d120s10P10U.npz",
+    "id": "1DVmQDuk2xQG-YPquNuSPd3S9M3qCiDVf",
+    "bytes": 160623826,
+    "sha256": "4ca926780142637ae75d85bb8269bbbb45c68227b63e63fbbd9f61087a14dcc5"
+  },
+  {
+    "name": "test_www_WEE_30H3600M1440d120s10P10U.npz",
+    "id": "1pKQ0MFQsaxq7jbdPABEfy0M6WhvtWtFt",
+    "bytes": 93165569,
+    "sha256": "7f2bc9306b7d68c40a7c2bd18d3acf931b82496eb62a7b27078b02fe6b76cd36"
+  },
+  {
+    "name": "train_www_GOW_NYC_120H10800M1440d120s50P10U.npz",
+    "id": "1zhGrTPTbwP88OPeyLWyRmLJz2isqSdoN",
+    "bytes": 69057720,
+    "sha256": "92e7f24104690d9f4bc75967fabb881f8743174f2bb01928c17946059859a7dd"
+  },
+  {
+    "name": "train_www_GOW_TKY_120H10800M1440d120s10P10U.npz",
+    "id": "1S0qy26sf3MOWt5ta7HHb50pDh8gFpjin",
+    "bytes": 125963976,
+    "sha256": "52ad9d814ffbba743e38c6a68c3eeffebd506f17069ac4c45ce6c1804a095f0c"
+  },
+  {
+    "name": "train_www_WEE_30H3600M1440d120s10P10U.npz",
+    "id": "1zTT2EaobtUNzaZYA3_9c3m_qhbggLG4Z",
+    "bytes": 159067534,
+    "sha256": "00dc8f6cc72fe160d21b753aa19c787af405328074850520c3490163161cf5fb"
+  },
+  {
+    "name": "val_www_GOW_NYC_120H10800M1440d120s50P10U.npz",
+    "id": "1vJDX3jbBLs1r72eqA9QF0Kv5jYePryMd",
+    "bytes": 56965719,
+    "sha256": "62abd708a583d03831703403cd5cc3fe96db41872526ea8cabf7b7bd03373d8f"
+  },
+  {
+    "name": "val_www_GOW_TKY_120H10800M1440d120s10P10U.npz",
+    "id": "1PMerfTRF12yg5dsbHVSLIkFDhjx748DC",
+    "bytes": 105462189,
+    "sha256": "31d48c0a7c24af2b0b3aab2f771cf602edce745b4ec94579cfd3df9e12a22897"
+  },
+  {
+    "name": "val_www_WEE_30H3600M1440d120s10P10U.npz",
+    "id": "1m5qcu4PPVIw-DSvvgvxrG55uvj-bfKbl",
+    "bytes": 78058535,
+    "sha256": "b6390ec8cb5b2d6a65f6e63011f9e2ea59e7c7209a7ba34872bf03bb5bb05b0d"
+  }
+]

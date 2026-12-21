@@ -6,7 +6,7 @@ from copy import deepcopy
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence, pad_packed_sequence
 
 
 def make_encoder(kind, input_size, hidden_size, layers, dropout=0.0):
@@ -35,14 +35,18 @@ class TargetLayout:
         self.steps = (self.prefixes - 1).to(inputs.device)
 
     def pack(self, features, encoder):
-        if encoder.bidirectional:
+        if encoder.bidirectional and len(self.rows) != len(self.lengths):
             # A reverse RNN on the full trajectory would see future check-ins.
-            # Restrict each example to precisely its observed prefix.
-            features = features.index_select(0, self.rows)
-            lengths = self.prefixes
-        else:
-            lengths = self.lengths
-        return pack_padded_sequence(features, lengths, batch_first=True, enforce_sorted=False)
+            # Pack indices first so each observed prefix only gathers the real
+            # events. Expanding [targets, max_length, width] can exhaust memory.
+            columns = torch.arange(features.size(1), device=features.device)
+            positions = self.rows[:, None] * features.size(1) + columns
+            packed = pack_padded_sequence(positions, self.prefixes, batch_first=True,
+                                          enforce_sorted=False)
+            observed = features.flatten(0, 1).index_select(0, packed.data)
+            return PackedSequence(observed, packed.batch_sizes,
+                                  packed.sorted_indices, packed.unsorted_indices)
+        return pack_padded_sequence(features, self.lengths, batch_first=True, enforce_sorted=False)
 
     def encode(self, encoder, packed):
         sequence, state = encoder(packed)
@@ -124,6 +128,26 @@ class ContrastiveModel(nn.Module):
         if self.social is None:
             return embedding(ids)
         return self.social(embedding.weight, ids)
+
+    def init_venue_features(self, config, count):
+        # Fixed BERT features belong to the dataset, not to the checkpoint.
+        # Accept either [venue, 768] or the original [venue, 1, 768].
+        if config.category_vector is None:
+            raise ValueError("category_vector must contain one feature vector per venue")
+        categories = torch.as_tensor(config.category_vector, dtype=torch.float32).detach()
+        if categories.ndim == 3 and categories.shape[1] == 1:
+            categories = categories[:, 0]
+        if categories.ndim != 2 or len(categories) < count:
+            raise ValueError("category_vector must have shape [venues, features]")
+        self.register_buffer("category_vector", categories, persistent=False)
+        self.category_dense = nn.Linear(categories.shape[1], config.category_size)
+        self.geohash_dense = nn.Linear(12, config.geohash_size)
+        return config.loc_emb_size + config.geohash_size + config.category_size
+
+    def venue_features(self, loc, embeddings, geohashes):
+        category = self.category_dense(F.embedding(loc, self.category_vector))
+        geohash = self.geohash_dense(geohashes)
+        return torch.cat([embeddings, geohash, category], dim=-1)
 
     def init_contrastive(self, config, feature_size, user_size, dropout):
         self.social = None

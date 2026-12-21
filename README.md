@@ -2,7 +2,19 @@
 
 Implementation of [Spatial-Temporal Cross-View Contrastive Pre-training for Check-in Sequence Representation Learning](https://arxiv.org/abs/2407.15899). The three tasks are next-location prediction (POI), trajectory–user linking (TUL) and time prediction (TP).
 
-## Quick start
+## Reproduce the paper
+
+The [paper protocol](benchmarks/PAPER.md) covers the authors' three releases, all nine tasks, and five independent seeds. Start with the following commands after installing the requirements. Use trusted archives only. Some original arrays use Python pickle.
+
+```sh
+python -m benchmarks.download --dataroot ./STCCR_data
+python -m benchmarks.paper --dataroot ./STCCR_data
+python -m benchmarks.paper --smoke --device cpu --dataroot ./STCCR_data
+```
+
+The short run checks the pipeline. Use `--run` for score comparisons. The paper profile disables calibration, retrieval and rhythm residuals. The full five-seed results remain unverified.
+
+## Quick start with the extended model
 
 Use Python 3.10+ in a virtual environment. Install a suitable PyTorch build for the target device. The standard path runs on CPU or CUDA without DGL or NNI.
 

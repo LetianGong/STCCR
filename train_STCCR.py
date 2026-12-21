@@ -15,6 +15,9 @@ def main(argv=None):
         for dataset in loaded[:3]:
             dataset.restrict_to_current_session()
     train = loaded[0]
+    if args.paper:
+        from paper_protocol import normalize_history
+        normalize_history(loaded[:3])
     ints = (
         "loc_emb_size",
         "geohash_size",
@@ -44,6 +47,7 @@ def main(argv=None):
         "epsilon",
     )
     settings = STCCR_ModelConfig(
+        paper_mode=args.paper,
         loc_size=train.venue_cnt,
         uid_size=train.user_cnt,
         tim_size=48,
