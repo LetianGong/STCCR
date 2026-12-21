@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from benchmarks import paper
+from benchmarks import paper, spatial_validation
 from paper_protocol import normalize_history
 import training
 
@@ -53,6 +53,43 @@ class PaperProtocolTests(unittest.TestCase):
                 "STCCR_wee_POI.conf", ["--paper", "--bit-geohash", "--prefix-budget", "8"])
         self.assertTrue(args.bit_geohash)
         self.assertEqual(args.prefix_budget, 8)
+
+    def test_tul_pool_cannot_change_another_task_or_enable_calibration(self):
+        for task, flags in (("POI", ["--paper"]), ("TP", ["--paper"]),
+                            ("TUL", []), ("TUL", ["--paper", "--calibrate"])):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                training.read_options(f"STCCR_wee_{task}.conf", [*flags, "--tul-pool"],
+                                      time_prediction=task == "TP")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            paper.main(["--smoke", "--tul-pool", "--tasks", "TUL", "POI"])
+        with redirect_stdout(StringIO()):
+            args, *_ = training.read_options(
+                "STCCR_wee_TUL.conf", ["--paper", "--tul-pool", "--bit-geohash"])
+        self.assertTrue(args.bit_geohash and args.tul_pool)
+        self.assertFalse(args.calibrate)
+
+    def test_pool_comparison_holds_inputs_fixed_across_pairs(self):
+        data = SimpleNamespace(user_cnt=100, X_users=np.arange(100))
+        args = ["--dataset", "wee", "--compare-pool", "--all-users", "--tul-session-only"]
+        output = StringIO()
+        with patch.object(spatial_validation, "datasets", return_value=([data, data], [])) as loader, \
+                patch.object(spatial_validation, "trial", return_value={"mrr": .5}) as run, \
+                redirect_stdout(output):
+            spatial_validation.main(args)
+        loader.assert_called_once_with(Path("STCCR_data"), "wee", True)
+        expected = [(s, True, p) for s in (11, 23, 47) for p in (False, True)]
+        self.assertEqual([c.args[-3:] for c in run.call_args_list], expected)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        for row, (seed, bits, pool) in zip(rows, expected):
+            self.assertEqual((row["seed"], row["bit_geohash"], row["tul_pool"]), (seed, bits, pool))
+            self.assertEqual((row["train"], row["validation"]), (100, 100))
+            self.assertTrue(row["session_only"] and row["all_users"])
+        with patch.object(spatial_validation, "datasets", return_value=([data, data], [])), \
+                patch.object(spatial_validation, "trial", return_value={}) as run, \
+                redirect_stdout(StringIO()):
+            spatial_validation.main(["--dataset", "wee"])
+        self.assertEqual([c.args[-2:] for c in run.call_args_list], [(False, False), (True, False)] * 3)
+        self.assertEqual(len(run.call_args_list[0].args[0]), spatial_validation.COHORTS["wee"])
 
     def test_statistics_use_history_only(self):
         def dataset(values):
@@ -172,6 +209,18 @@ class PaperProtocolTests(unittest.TestCase):
                 self.assertNotIn("--mode", flags)
             model.reset_mock()
             paper.main(variant)
+            self.assertTrue(all("eval" in c.args[0] for c in model.call_args_list))
+            model.reset_mock()
+            pooled = [*variant, "--tul-pool"]
+            pooled[pooled.index("POI")] = "TUL"
+            paper.main(pooled)
+            for call in model.call_args_list:
+                flags = call.args[0]
+                self.assertIn("--tul-pool", flags)
+                self.assertIn("tul_pool", Path(flags[flags.index("--checkpoint") + 1]).parts)
+                self.assertNotIn("--mode", flags)
+            model.reset_mock()
+            paper.main(pooled)
             self.assertTrue(all("eval" in c.args[0] for c in model.call_args_list))
 
 

@@ -16,6 +16,10 @@ The short run checks the pipeline. Use `--run` for score comparisons. The paper 
 
 [Spatial encoder experiment and memory controls](benchmarks/PAPER.md#spatial-encoder-experiment-and-memory-controls) describes the optional `--bit-geohash` model and `--prefix-budget` for long histories. Both are off by default. The [paired NYC, Tokyo and WeePlace TUL comparisons](benchmarks/PAPER.md#paired-tul-validation-on-all-three-releases) use training and validation trajectories only. These small, uncalibrated experiments use three seeds and a fixed sample of users per release. WeePlace includes just 23 sampled users, so its Acc@20 is close to saturation.
 
+The optional [pooled venue readout](benchmarks/TUL_POOL.md) adds the visit frequencies of observed venues to the TUL classifier. Use `--paper --bit-geohash --tul-pool` with a TUL configuration when training and reloading. The validation report separates released histories from the stricter current-session experiment. No calibration is used.
+
+The [paired held-out test](benchmarks/TUL_POOL.md#held-out-tul-test) uses all users, current sessions only, one separate seed and the compact training schedule. All three TUL comparisons improved over the preceding spatial encoder. They remain below the published ranking scores.
+
 ## Quick start with the extended model
 
 Use Python 3.10+ in a virtual environment. Install a suitable PyTorch build for the target device. The standard path runs on CPU or CUDA without DGL or NNI. Supported Macs can opt into [Apple GPU evaluation and training](benchmarks/PAPER.md#apple-gpu-check) with `--device mps`.

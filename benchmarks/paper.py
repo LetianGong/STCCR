@@ -88,6 +88,8 @@ def variant(opts):
     options = {}
     if opts.bit_geohash:
         options["bit_geohash"] = True
+    if opts.tul_pool:
+        options["tul_pool"] = True
     if opts.prefix_budget:
         options["prefix_budget"] = opts.prefix_budget
     return options
@@ -151,6 +153,8 @@ def run(opts):
                     cli.append("--smoke")
                 if opts.bit_geohash:
                     cli.append("--bit-geohash")
+                if opts.tul_pool:
+                    cli.append("--tul-pool")
                 if opts.prefix_budget:
                     cli.extend(["--prefix-budget", str(opts.prefix_budget)])
                 replay = opts.eval_only or (opts.resume and path.with_suffix(".json").is_file())
@@ -187,6 +191,8 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--bit-geohash", action="store_true",
                         help="Experimental binary geohashes with normalized venue inputs")
+    parser.add_argument("--tul-pool", action="store_true",
+                        help="Add a pooled venue readout to TUL. Requires --tasks TUL")
     parser.add_argument("--prefix-budget", type=int, default=0,
                         help="Group supervised prefixes by total number of recurrent events")
     mode = parser.add_mutually_exclusive_group()
@@ -207,6 +213,10 @@ def main(argv=None):
         parser.error("--prefix-budget must be nonnegative")
     if opts.bit_geohash:
         opts.output_dir /= "bit_geohash"
+    if opts.tul_pool:
+        if opts.tasks != ["TUL"]:
+            parser.error("--tul-pool requires --tasks TUL")
+        opts.output_dir /= "tul_pool"
     if opts.prefix_budget:
         opts.output_dir /= f"budget-{opts.prefix_budget}"
     opts.output_dir.mkdir(parents=True, exist_ok=True)

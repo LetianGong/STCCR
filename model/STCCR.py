@@ -1,5 +1,7 @@
 """STCCR for location prediction and trajectory–user linking."""
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -70,6 +72,7 @@ class STCCR(ContrastiveModel):
         user_size = config.user_emb_size if self.downstream == "POI" else 0
         classes = self.loc_size if self.downstream == "POI" else self.user_size
         self.dense = nn.Linear(size * 2 + user_size, classes)
+        self.tul_pool = None
         self.init_contrastive(config, size, user_size, config.dropout_spatial)
         if not self.paper_mode:
             self.retrieval = RetrievalHead(self.user_size, self.loc_size, config.loc_emb_size, self.downstream)
@@ -88,6 +91,26 @@ class STCCR(ContrastiveModel):
 
     def project_spatial(self, features):
         return self.projection_head(features)
+
+    def enable_tul_pool(self):
+        """Add a linear readout of observed venue frequencies to the TUL head."""
+        if not self.paper_mode or self.downstream != "TUL":
+            raise ValueError("The pooled venue readout requires the publication TUL encoder")
+        if self.tul_pool is None:
+            # Keep both variants on the same pretraining and shuffle RNG stream.
+            with torch.random.fork_rng(devices=[]):
+                layer = nn.Linear(self.emb_loc.embedding_dim, self.user_size, bias=False)
+                nn.init.xavier_uniform_(layer.weight)
+                self.tul_pool = layer.to(self.dense.weight)
+
+    @staticmethod
+    def pooled_venues(venues, lengths):
+        # Venue 0 is a real place. Only the valid length determines padding.
+        step = torch.arange(venues.shape[1], device=venues.device)
+        mask = step < lengths.to(venues.device)[:, None]
+        pooled = (venues * mask.unsqueeze(-1)).sum(1)
+        # Normalizing the sum gives the direction of the visit-weighted mean.
+        return F.normalize(pooled, dim=-1, eps=1e-6) * math.sqrt(pooled.shape[-1])
 
     def forward(self, batch, mode='test', cont_conf=None, downstream=None, queue=None,
                 use_the_queue=False, return_ranks=False, skip_ranking=False, return_logits=False):
@@ -123,6 +146,8 @@ class STCCR(ContrastiveModel):
                                  queue, use_the_queue), queue
         # TUL never receives the label user ID as input, even for contrast.
         logits = self.dense(torch.cat(features, dim=1))
+        if self.tul_pool is not None:
+            logits = logits + self.tul_pool(self.pooled_venues(venues, layout.lengths))
         if not self.paper_mode:
             if predict_poi:
                 last = venues[layout.rows, layout.steps]

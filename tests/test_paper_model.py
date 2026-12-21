@@ -85,6 +85,60 @@ class PaperModelTests(unittest.TestCase):
             restored.load_state_dict(model.state_dict(), strict=True)
             torch.testing.assert_close(logits, restored(inputs, return_logits=True)[1])
 
+    def test_tul_pool_counts_repeats_and_valid_zero_venues_only(self):
+        model = paper_model("TUL")
+        model.enable_tul_pool()
+        embeddings = torch.eye(4, requires_grad=True)
+        visits = embeddings[torch.tensor([[0, 0, 1, 2], [3, 0, 0, 0]])]
+        summary = model.pooled_venues(visits, torch.tensor([3, 1]))
+        expected = torch.tensor([[2., 1., 0., 0.], [0., 0., 0., 1.]])
+        torch.testing.assert_close(summary, 2 * torch.nn.functional.normalize(expected))
+        summary.sum().backward()
+        self.assertGreater(embeddings.grad[0].norm(), 0)
+        self.assertEqual(embeddings.grad[2].norm(), 0)
+
+    def test_tul_pool_is_label_free_and_reloads_strictly(self):
+        model = paper_model("TUL")
+        model.enable_bit_geohash()
+        rng = torch.get_rng_state()
+        model.enable_tul_pool()
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        inputs = sample()
+        inputs.X_all_geohash.fill_(11)
+        model.eval()
+        loss, logits, _ = model(inputs, return_logits=True)
+        loss.backward()
+        self.assertGreater(model.tul_pool.weight.grad.norm(), 0.)
+        self.assertGreater(model.emb_loc.weight.grad.norm(), 0.)
+        modified = deepcopy(inputs)
+        modified.X_all_loc[0, 2] = 6
+        modified.X_users.add_(1)
+        del modified.Y_tau, modified.Y_location, modified.target_lengths
+        torch.testing.assert_close(model(modified, return_logits=True)[1], logits)
+        restored = paper_model("TUL")
+        restored.enable_bit_geohash()
+        with self.assertRaises(RuntimeError):
+            restored.load_state_dict(model.state_dict())
+        restored.enable_tul_pool()
+        restored.load_state_dict(model.state_dict())
+        torch.testing.assert_close(restored.eval()(modified, return_logits=True)[1], logits)
+        with self.assertRaisesRegex(ValueError, "TUL"):
+            paper_model("POI").enable_tul_pool()
+
+    def test_tul_pool_changes_only_supervised_readout(self):
+        model = paper_model("TUL")
+        pooled = deepcopy(model)
+        pooled.enable_tul_pool()
+        inputs = sample()
+        del inputs.X_users, inputs.X_user, inputs.Y_location, inputs.Y_tau
+        rng = torch.get_rng_state()
+        base_losses = model(inputs, mode="pretrain")[0]
+        torch.set_rng_state(rng)
+        losses = pooled(inputs, mode="pretrain")[0]
+        torch.testing.assert_close(losses, base_losses, rtol=0, atol=0)
+        sum(losses).backward()
+        self.assertIsNone(pooled.tul_pool.weight.grad)
+
     def test_bidirectional_prefix_masks_future_locations_clocks_and_targets(self):
         original = sample()
         changed = deepcopy(original)

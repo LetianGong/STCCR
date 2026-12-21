@@ -132,3 +132,5 @@ Results are mean ± sample standard deviation over paired seeds 11, 23 and 47. T
 **WeePlace limitation.** Only 23 identities occur in this validation sample. Even ranking users by their training session counts alone, with lower IDs winning ties, reaches 98.06% Acc@20. Acc@5 and MRR distinguish these variants more clearly. The small cohort does not represent the difficulty of identifying users across the full release.
 
 This experiment changes the geohash representation and channel scaling together. It cannot attribute the gain to one change in isolation.
+
+The [TUL pooling experiment](TUL_POOL.md) keeps both of these changes fixed and tests whether a frequency summary improves the supervised readout. It includes a separate comparison with all previous sessions removed.

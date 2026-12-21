@@ -29,6 +29,8 @@ def read_options(default_config, argv=None, *, time_prediction=False):
                         help="Use the publication model, Table 4 settings and two-stage training")
     parser.add_argument("--bit-geohash", action="store_true",
                         help="Experimental paper variant with binary geohashes and normalized venue inputs")
+    parser.add_argument("--tul-pool", action="store_true",
+                        help="Add a pooled venue readout to the paper TUL classifier")
     parser.add_argument("--prefix-budget", type=int, default=0,
                         help="Bound supervised BiGRU events per group. Zero disables grouping.")
     parser.add_argument("--smoke", action="store_true",
@@ -66,6 +68,8 @@ def read_options(default_config, argv=None, *, time_prediction=False):
     config = configparser.ConfigParser()
     with args.config.open(encoding="utf-8") as stream:
         config.read_file(stream)
+    if args.tul_pool and (not args.paper or time_prediction or config["Model"]["downstream"] != "TUL"):
+        parser.error("--tul-pool requires --paper with a TUL configuration")
     if args.paper:
         from paper_protocol import configure
         if args.calibrate or getattr(args, "decoder", None) == "MAE":
@@ -293,6 +297,9 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
         if getattr(args, "bit_geohash", False):
             model.enable_bit_geohash()
             directory /= "bit_geohash"
+        if getattr(args, "tul_pool", False):
+            model.enable_tul_pool()
+            directory /= "tul_pool"
         model.prefix_budget = getattr(args, "prefix_budget", 0)
         if model.prefix_budget:
             directory /= f"budget-{model.prefix_budget}"
