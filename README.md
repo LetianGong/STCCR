@@ -30,7 +30,7 @@ python prepare_data/prepare_data.py --config prepare_data/prepare_config/prepare
 python train_STCCR.py --config config/STCCR_gow_nyc_POI.conf --dataroot ./data/new_datasets \
   --social-edges ./data/new_datasets/social_edges_www_GOW_NYC_120H10800M1440d120s50P10U.npy
 python train_STCCR.py --config config/STCCR_gow_nyc_TUL.conf --dataroot ./data/new_datasets \
-  --tul-session-only --calibrate
+  --tul-session-only
 python train_STCCR_TP.py --config config/STCCR_gow_nyc_TP.conf --dataroot ./data/new_datasets
 ```
 
@@ -55,7 +55,15 @@ Preprocessing follows the session layout of [CACSR](https://github.com/LetianGon
 - Spatial topics use geohashes, category features, balanced prototype assignments, swapped consistency and reweighted negatives. A two-view queue belongs to the current training run.
 - Temporal contrast uses a momentum encoder and an angular margin. Cross-view contrast is bidirectional with learned temperature. Momentum updates occur after optimizer steps. Bidirectional RNNs operate on observed prefixes.
 - Optional `--social-edges FILE.npy` adds one graph attention layer to user embeddings in POI and TP. Supply the same internal-ID edge array of shape `[2, E]` on reload. Edges are symmetrized and deduplicated with one self-loop per user. TUL rejects this flag to protect the unknown identity.
-- TP supports `--decoder LogNormMix` and the legacy `--decoder MAE`. Training uses absolute error in standardized log time. Evaluation reports minutes for MAE/RMSE and a ratio for MAPE with a one-minute denominator floor.
+- POI and TUL add learned user–venue scores to the classifier logits. POI also learns a transition from the last venue and a return weight for each of the last 32 positions in the observed prefix. TUL uses masked attention over observed venues and scores every candidate identity. Only the loss receives the true TUL label.
+- TP adds a bounded residual in standardized log time using the last observed location, local daily cycles, weekend indicator and elapsed-time statistics. Archives without local clocks use a zero clock vector. MAE and RMSE are reported in minutes and MAPE is a ratio with a one-minute denominator floor.
 - Optional `--calibrate` fits an extra prediction adjustment after checkpoint selection. It uses observed training locations and validation MRR for ranking, or a validation-only MAE multiplier for TP. Use the same flag and splits when reloading. This extension is outside the paper. Compare both modes because improvements in ranking or MAE may come with higher cross-entropy, RMSE or MAPE.
 
-Legacy GRU weights require matching dimensions and input features. Use the MAE head for old TP weights. Changes to input alignment and contrastive learning affect predictions. The previous implementation remains available at [7a20042](https://github.com/LetianGong/STCCR/tree/7a200422169d456a2faa8f6a1876e484255319f4).
+### Training the new heads
+
+The heads extend the paper and run without calibration. The [paired CPU results](benchmarks/README.md) cover raw Foursquare and reconstructed Gowalla. Older [v1](https://github.com/LetianGong/STCCR/tree/c98c98605fd69a383b35bc6b6ca946019bcf4653) checkpoints load with the added scores initialized to zero. Retrain to learn the new parameters. For the [original implementation](https://github.com/LetianGong/STCCR/tree/7a200422169d456a2faa8f6a1876e484255319f4), use matching GRU dimensions and the MAE head for TP. Original input alignment differed.
+
+- `--decoder MAE` trains the rhythm branch jointly. The standardized absolute log error includes a training-only squared penalty for positive log errors to limit overestimates of short gaps. Set `overprediction_weight` in `[DecoderT]` to change its weight (default 0.25 for MAE and 0 for LogNormMix).
+- `--decoder LogNormMix` first trains the base model with the original log error. The training script freezes the selected backbone and caches train and validation features on the CPU. Two candidate rhythm heads start from the same weights. One minimizes absolute log error. The other minimizes MAE plus RMSE divided by the training geometric mean (at least one minute), plus 0.1 times MAPE. Both use training targets only. At each epoch, selection requires lower validation MAE and no increase in validation RMSE, MAPE or log error over the base model. The best average ratio across the four metrics wins. If no head qualifies, the saved base prediction stays unchanged.
+
+The second stage uses up to 12 epochs per objective, Adam at 0.003 and batches of up to 4,096 target events. Set `rhythm_steps = 0` in `[DecoderT]` to skip it and the feature cache. Its weights are part of the ordinary checkpoint. Validation selection does not guarantee improvement on unseen data.

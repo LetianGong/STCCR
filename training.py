@@ -258,8 +258,21 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
 
     evaluation = {key: loader(key, data) for key, data in zip(splits, datasets)}
     if training["mode"] == "train":
+        staged = task == "TP" and model.decoder_name == "LogNormMix"
+        if staged:
+            steps = config["DecoderT"].getint("rhythm_steps", 12)
+            if steps < 0:
+                raise ValueError("rhythm_steps must be nonnegative")
+            model.rhythm.requires_grad_(False)
         train_loader = loader("train", datasets[0], shuffle=True)
         _train(model, train_loader, evaluation["val"], task, training, options, checkpoint, nni)
+        if staged:
+            from model.time_context import fit_mixture_residual
+
+            model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+            model.rhythm.requires_grad_(True)
+            if fit_mixture_residual(model, evaluation["train"], evaluation["val"], steps):
+                _save_checkpoint(model, checkpoint)
     elif args.checkpoint is None and not checkpoint.exists() and task != "TP" and not args.tul_session_only:
         legacy = args.output_dir / name / "STCCR" / "best.params"
         if legacy.exists():

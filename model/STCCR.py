@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from model.contrastive import ContrastiveModel, TargetLayout, make_encoder
+from model.ranking import RetrievalHead
 from model.utils import DotDict
 
 
@@ -81,11 +82,18 @@ class STCCR(ContrastiveModel):
         classes = self.loc_size if self.downstream == "POI" else self.user_size
         self.dense = nn.Linear(size * 2 + user_size, classes)
         self.init_contrastive(config, size, user_size, config.dropout_spatial)
+        self.retrieval = RetrievalHead(self.user_size, self.loc_size, config.loc_emb_size, self.downstream)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # An adjustment chosen on another checkpoint is no longer applicable.
         self.history_prior = None
         self.history_weight = 0.0
+        branch = prefix + "retrieval."
+        if not any(key.startswith(branch) for key in state_dict):
+            # Only migrate a completely absent branch. A partial modern
+            # checkpoint must still fail strict loading.
+            self.retrieval.reset_parameters()
+            self.retrieval.state_dict(destination=state_dict, prefix=branch)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def project_spatial(self, features):
@@ -102,7 +110,8 @@ class STCCR(ContrastiveModel):
 
         category = self.category_dense(F.embedding(loc, self.category_vector))
         geohash = self.geohash_dense(batch.X_all_geohash)
-        spatial_features = torch.cat([self.emb_loc(loc), geohash, category], dim=-1)
+        venues = self.emb_loc(loc)
+        spatial_features = torch.cat([venues, geohash, category], dim=-1)
         # X_tau contains the observed gap ending at each input check-in.
         # The gap to the next (target) check-in must never enter the encoder.
         times = self.emb_tim(batch.X_all_tim)
@@ -124,6 +133,12 @@ class STCCR(ContrastiveModel):
                                  queue, use_the_queue), queue
         # TUL never receives the label user ID as input, even for contrast.
         logits = self.dense(torch.cat(features, dim=1))
+        if predict_poi:
+            last = venues[layout.rows, layout.steps]
+            residual = self.retrieval.predict(loc, batch.X_users, layout, last)
+        else:
+            residual = self.retrieval.link(loc, layout.lengths.to(loc.device))
+        logits = logits + residual
         if not self.training and self.history_prior is not None:
             logits = logits + self.history_weight * self.history_prior(batch)
         labels = batch.Y_location if predict_poi else batch.X_users

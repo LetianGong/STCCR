@@ -57,7 +57,23 @@ def _build_graphs(
 
 
 class SessionBasedSequenceDataset(SessionDataset):
-    """Only the observed locations, intervals and user are required by the TP model."""
+    """Use observed local hours if present, with a gap-only fallback for old data."""
+
+    def __init__(self, split, loader, device, user_cnt, venue_cnt):
+        super().__init__(split, loader, device, user_cnt, venue_cnt)
+        self.X_all_tim = None
+        if split + "X_local_hours" in loader and split + "X_local_weekdays" in loader:
+            hours = loader[split + "X_local_hours"]
+            weekdays = loader[split + "X_local_weekdays"]
+            if len(hours) != len(self) or len(weekdays) != len(self):
+                raise ValueError(f"Inconsistent number of {split} time sequences")
+            self.X_all_tim = []
+            for i, n in enumerate(self.X_lengths):
+                if min(len(hours[i]), len(weekdays[i])) < n:
+                    raise ValueError(f"Missing observed time in {split} row {i}")
+                self.X_all_tim.append(
+                    np.asarray(hours[i][:n], dtype=np.int64) + 24 * (np.asarray(weekdays[i][:n]) >= 5)
+                )
 
 
 def load_data_for_STCCR_TP(
@@ -124,6 +140,10 @@ def collate_session_based(batch):
     ids = sorted((i for _, i in batch), key=dataset.X_lengths.__getitem__, reverse=True)
     return session_Batch(
         X_location=pad([dataset.X_locations[i] for i in ids], device, torch.long),
+        X_all_tim=(
+            pad([dataset.X_all_tim[i] for i in ids], device, torch.long)
+            if dataset.X_all_tim is not None else None
+        ),
         X_tau=pad([dataset.X_taus[i] for i in ids], device, torch.float32),
         Y_location=pad([dataset.Y_locations[i] for i in ids], device, torch.long),
         Y_tau=pad([dataset.Y_taus[i] for i in ids], device, torch.float32),

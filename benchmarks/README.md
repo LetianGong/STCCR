@@ -2,7 +2,63 @@
 
 This is an exploratory, paired CPU benchmark on two city subsets. It tests the three STCCR task heads and an optional downstream calibration procedure. The paper uses different datasets and training settings.
 
-## Results
+## Uncalibrated model comparison
+
+All results in this section use the model output with calibration disabled. Original refers to [7a20042](https://github.com/LetianGong/STCCR/tree/7a20042), v1 to [c98c986](https://github.com/LetianGong/STCCR/tree/c98c986), and v2 to the new retrieval and rhythm heads. The [per-seed results](foursquare.csv) include all three versions. The two city splits, task definitions and five-epoch protocol are described below.
+
+The following means use seeds 11, 23 and 47. Each classification cell lists MRR, Hit@1 and Hit@20 in that order. Higher is better.
+
+| City | Task | Original | v1 | v2 |
+|---|---|---:|---:|---:|
+| NYC | POI | .27991 / .13853 / .74892 | .27362 / .13258 / .74405 | .34869 / .19481 / .85444 |
+| NYC | TUL | .87494 / .83734 / .97342 | .86212 / .81652 / .96830 | .91567 / .89209 / .98015 |
+| Tokyo | POI | .33327 / .18038 / .76708 | .32686 / .18090 / .74948 | .39390 / .25259 / .82039 |
+| Tokyo | TUL | .83645 / .79185 / .94712 | .81889 / .76570 / .94862 | .89250 / .85688 / .97459 |
+
+Time prediction uses the MAE decoder. Each cell lists MAE and RMSE in minutes, followed by MAPE as a ratio with a one-minute denominator floor. Lower is better. The additional seeds are 97, 127 and 173.
+
+| City | Seeds | Original | v1 | v2 |
+|---|---|---:|---:|---:|
+| NYC | First three | 267.62 / 455.08 / 3.9044 | 267.65 / 457.28 / 3.5477 | 262.92 / 452.91 / 2.2413 |
+| Tokyo | First three | 194.09 / 382.28 / 1.4571 | 194.57 / 383.14 / 1.5191 | 188.22 / 373.27 / 1.4484 |
+| NYC | Additional three | 272.37 / 461.28 / 3.9228 | 268.23 / 455.25 / 4.0772 | 260.63 / 449.37 / 2.3885 |
+| Tokyo | Additional three | 194.42 / 382.14 / 1.6341 | 194.94 / 383.46 / 1.6469 | 187.38 / 372.57 / 1.4606 |
+
+Against v1, v2 improved all 54 paired metrics on the first three seeds and all 18 on the additional TP seeds. Against the original, 68 of 72 improved. The exceptions were NYC RMSE on seed 47 and Tokyo MAPE on seeds 11, 47 and 127. These are correlated measurements on the same splits. An earlier TP experiment exposed a Tokyo MAPE regression. We compared training penalties on validation data and used 0.25 for both cities. The test sets had been seen during development, so this is exploratory evidence. The additional seeds measure initialization variability on the same data.
+
+### Reconstructed Gowalla without calibration
+
+The following test scores use the [SNAP preparation steps](../README.md) and training configs for NYC and Tokyo, seed 42, two backbone epochs, batch size 32 and no social edges. All six classification runs improved MRR, every logged Hit@k and cross-entropy. The default TUL query includes historical sessions and may include training visits. The single-session rows remove these inputs at both training and evaluation. Eligibility filtering still uses the whole corpus.
+
+| City | POI MRR v1 → v2 | TUL MRR v1 → v2 | Single-session TUL MRR v1 → v2 |
+|---|---:|---:|---:|
+| NYC | .19067 → .29115 | .28590 → .32530 | .13320 → .17558 |
+| Tokyo | .24282 → .37534 | .71390 → .79497 | .39939 → .50382 |
+
+Gowalla uses LogNormMix. The base checkpoint is selected by validation MAE. Jointly changing the mixture and rhythm head during early experiments hurt some errors. The new script instead fits the rhythm head on frozen training features, with up to 12 additional epochs per objective. All four validation errors must stay at or below the base errors, and MAE must decrease. The selected objectives were minutes in NYC and log time in Tokyo. This extra training and model selection also contribute to the comparison.
+
+| City | MAE v1 → v2 | RMSE v1 → v2 | MAPE v1 → v2 |
+|---|---:|---:|---:|
+| NYC | 22.3333 → 21.7978 | 33.4980 → 33.3941 | 3.5170 → 3.2258 |
+| Tokyo | 14.3579 → 14.1851 | 25.8617 → 25.7714 | 1.7991 → 1.6411 |
+
+Run the following in each checkout with the same prepared files. PyTorch 2.9.1 and NumPy 2.1.3 were used for these CPU checks.
+
+```sh
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+for city in nyc tky; do
+  for task in POI TUL TP; do
+    script=train_STCCR.py
+    if [ "$task" = TP ]; then script=train_STCCR_TP.py; fi
+    python "$script" --config "config/STCCR_gow_${city}_${task}.conf" \
+      --dataroot ./data/new_datasets --device cpu --seed 42 --epochs 2 --batch-size 32
+  done
+  python train_STCCR.py --config "config/STCCR_gow_${city}_TUL.conf" --tul-session-only \
+    --dataroot ./data/new_datasets --device cpu --seed 42 --epochs 2 --batch-size 32
+done
+```
+
+## Historical Foursquare results through v1
 
 Each entry gives the test mean ± sample standard deviation over seeds 11, 23 and 47. Higher mean reciprocal rank (MRR) and top-k accuracy are better. Lower mean absolute error (MAE) and root mean squared error (RMSE), in minutes, are better.
 
@@ -28,18 +84,20 @@ The uncalibrated update lost MRR in both cities and slightly increased time erro
 
 The original and updated models took a combined 275.20 and 85.10 seconds respectively for their 18 training runs each on one CPU thread (3.23× speedup, PyTorch 2.9.1). This timing covers batch construction, forward/backward passes, and optimization. It excludes data preparation, validation, calibration and testing. The original sorts the full class vocabulary during training, while the update skips unused ranking work.
 
-## Reproduction
+## Reproducing the Foursquare comparisons
 
-Use a trusted checkout of the original code. The benchmark imports Python source from that directory and removes its forced CUDA transfers in memory. Start in the repository root with the two raw files `dataset_TSMC2014_NYC.txt` and `dataset_TSMC2014_TKY.txt` under `dataset_tsmc2014/`.
+Use a trusted checkout of the original code. The benchmark imports Python source from that directory and removes its forced CUDA transfers in memory. Start in the repository root with the two raw files `dataset_TSMC2014_NYC.txt` and `dataset_TSMC2014_TKY.txt` under `dataset_tsmc2014/`. Use a fresh shell for Foursquare. The script sets one PyTorch thread. Explicitly exporting the Gowalla BLAS and OpenMP thread settings changed some classification results slightly on macOS. In that v2 repeat, NYC POI and TUL MRR averaged .34824 and .91784, and Tokyo averaged .39311 and .89275.
 
 ```sh
 mkdir -p ../stccr-original
 git archive 7a200422169d456a2faa8f6a1876e484255319f4 model | tar -x -C ../stccr-original
 python -m benchmarks.compare_stccr --data ./dataset_tsmc2014 --baseline ../stccr-original > paired.jsonl
+python -m benchmarks.compare_stccr --data ./dataset_tsmc2014 --baseline ../stccr-original \
+  --tasks TP --seeds 97 127 173 > extra-time.jsonl
 python -m benchmarks.compare_stccr --data ./dataset_tsmc2014 --baseline ../stccr-original --calibrated-only > calibrated.jsonl
 ```
 
-Each line contains one seed, split sizes, checkpoint epoch, test metrics and training time. Calibrated runs also include the selected adjustment. The benchmark retrains the updated models with the same seeds before calibrating.
+Each line contains one seed, variant, split sizes, checkpoint epoch, test metrics and training time. The default reads v1 from local Git history. For a shallow clone, pass `--previous` with a trusted checkout of c98c986. Use `--variants original v1` to repeat just the historical raw comparison. The separate calibrated command retrains v1 only.
 
 ### Data and task definitions
 
@@ -66,7 +124,7 @@ The optional `--calibrate` behavior of the training scripts is a separate extens
 
 Dingqi Yang, Daqing Zhang, Vincent W. Zheng, and Zhiyong Yu. “Modeling User Activity Preference by Leveraging User Spatial Temporal Characteristics in LBSNs.” *IEEE Transactions on Systems, Man, and Cybernetics: Systems*, 45(1), 129–142, 2015.
 
-## Additional check on raw Gowalla
+## Historical calibration checks on Gowalla through v1
 
 These are separate end-to-end checks using the [SNAP check-ins](https://snap.stanford.edu/data/loc-Gowalla.html). Use the preparation commands in the [README](../README.md) with the two Gowalla preparation configs. For each of the six training configs use `--device cpu --seed 42 --epochs 2 --batch-size 32`, then evaluate that checkpoint again with `--mode eval --calibrate`. No social edges were passed to these six models. TP uses LogNormMix. Each cell gives the updated model before and after calibration. These are single-seed checks without a legacy comparator.
 

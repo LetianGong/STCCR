@@ -34,6 +34,7 @@ def main(argv=None):
         num_layers=encoder.getint("num_of_rnn_layers"),
         dropout=encoder.getfloat("dropout"),
         decoder_name=decoder["decoder_name"],
+        overprediction_weight=decoder.getfloat("overprediction_weight", None),
         n_components=decoder.getint("n_components"),
         shift_init=mean,
         scale_init=std,

@@ -1,9 +1,10 @@
-"""Paired CPU sanity benchmark on raw Foursquare TSMC2014 NYC and TKY.
+"""Compare original STCCR, v1 and v2 on raw Foursquare TSMC2014 NYC and TKY.
 
 Use a trusted checkout of 7a200422169d456a2faa8f6a1876e484255319f4 as --baseline.
-Example from the repository root:
+Supply --previous for v1 (c98c986) or use the repository's local Git history.
+By default all three variants run without calibration. Example from the root:
 
-    python -m benchmarks.compare_stccr --data ./dataset_tsmc2014 --baseline ../old
+    python -m benchmarks.compare_stccr --data ./dataset_tsmc2014 --baseline ../old --previous ../v1
 
 This small chronological experiment is separate from the paper's datasets.
 Please cite Yang et al., "Modeling User Activity Preference by Leveraging
@@ -12,6 +13,7 @@ User Spatial Temporal Characteristics in LBSNs", IEEE TSMC Systems (2015).
 
 import argparse
 import json
+import subprocess
 import time
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -27,10 +29,25 @@ from model import STCCR, STCCR_TP
 from model.calibration import calibrate
 
 
+V1_COMMIT = "c98c98605fd69a383b35bc6b6ca946019bcf4653"
+VARIANTS = ("original", "v1", "v2")
+
+
 def load_baseline(root, module):
-    path = root / "model" / (module + ".py")
+    """Load the task implementation from a trusted checkout or the pinned v1 commit."""
+    path = Path("model") / (module + ".py")
+    if root is None:
+        path = f"{V1_COMMIT}:{path.as_posix()}"
+        try:
+            source = subprocess.check_output(
+                ["git", "show", path], cwd=Path(__file__).resolve().parents[1], text=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise RuntimeError("Pass --previous with a trusted checkout of c98c986") from error
+    else:
+        path = root / path
+        source = path.read_text()
     # The original Sinkhorn code forces CUDA even when all inputs are on CPU.
-    source = path.read_text().replace(".cuda(non_blocking=True)", "")
+    source = source.replace(".cuda(non_blocking=True)", "")
     namespace = {}
     exec(compile(source, str(path), "exec"), namespace)
     return SimpleNamespace(**namespace)
@@ -130,7 +147,8 @@ def make_batch(data, indices, task, legacy, geo):
         # no leading zero gap. Reserve a nonzero sentinel for its discarded
         # terminal location so even an unknown venue cannot change the length.
         return SimpleNamespace(
-            X_location=loc, X_user=users, X_length=torch.full((n,), length + int(legacy)),
+            X_location=loc, X_all_tim=hour, X_user=users,
+            X_length=torch.full((n,), length + int(legacy)),
             X_tau=gaps[:, 1:] if legacy else gaps, target_lengths=torch.ones(n, dtype=torch.long),
             Y_location=torch.ones(n, 1, dtype=torch.long), Y_tau=minutes[:, None],
         )
@@ -143,7 +161,7 @@ def make_batch(data, indices, task, legacy, geo):
     )
 
 
-def models(task, old, features, train):
+def models(task, old, features, train, previous):
     common = dict(loc_emb_size=16, hidden_size=32, tim_emb_size=8, uid_size=64,
                   user_emb_size=16, num_layers=2, rnn_type="GRU", k=8,
                   epsilon=0.05, theta=0.18, temperature=0.1)
@@ -153,23 +171,33 @@ def models(task, old, features, train):
                    shift_init=y.mean(), scale_init=y.std(), dropout=0.1,
                    time_interval_minutes=10, nmb_crops=[2], world_size=1)
         baseline = old.STCCR_TP(old.STCCR_TP_ModelConfig(**cfg))
-        updated = STCCR_TP.STCCR_TP(STCCR_TP.STCCR_TP_ModelConfig(**cfg))
+        v1 = previous.STCCR_TP(previous.STCCR_TP_ModelConfig(**cfg))
     else:
         cfg = dict(**common, loc_size=len(features), device="cpu", category_size=8,
                    geohash_size=8, category_vector=features, dropout_spatial=0.3,
                    dropout_rate_1=0.5, dropout_rate_2=0.5, downstream=task, tim_size=48)
         baseline = old.STCCR(old.STCCR_ModelConfig(**cfg))
-        updated = STCCR.STCCR(STCCR.STCCR_ModelConfig(**cfg))
+        v1 = previous.STCCR(previous.STCCR_ModelConfig(**cfg))
         baseline.temporal_encoder_momentum.requires_grad_(False)
 
-    # Original training initialization, paired weights in shared layers. The
-    # updated target encoder starts as a frozen copy of the actual online one.
+    # Preserve the exact original/v1 RNG sequence, including the v1 constructor
+    # before Xavier initialization, even when training only a single variant.
     for param in baseline.parameters():
         if param.ndim > 1:
             torch.nn.init.xavier_uniform_(param)
-    updated.load_state_dict(baseline.state_dict())
-    updated.temporal_encoder_momentum.load_state_dict(updated.temporal_encoder.state_dict())
-    return baseline, updated
+    v1.load_state_dict(baseline.state_dict())
+    v1.temporal_encoder_momentum.load_state_dict(v1.temporal_encoder.state_dict())
+
+    if task == "TP":
+        v2 = STCCR_TP.STCCR_TP(STCCR_TP.STCCR_TP_ModelConfig(**cfg, history_log1p=True))
+    else:
+        v2 = STCCR.STCCR(STCCR.STCCR_ModelConfig(**cfg))
+    # Keep v2's fresh initialization for new layers. Copy all v1 parameters and
+    # buffers strictly, including its momentum encoder, before either is trained.
+    state = v2.state_dict()
+    state.update(v1.state_dict())
+    v2.load_state_dict(state)
+    return {"original": baseline, "v1": v1, "v2": v2}
 
 
 @torch.no_grad()
@@ -181,7 +209,7 @@ def evaluate(model, data, task, legacy, geo):
         options = {} if legacy or task == "TP" else {"return_ranks": True}
         _, pred, *_ = model(batch, mode="test", cont_conf=[0] * 4, downstream=task, **options)
         if task == "TP":
-            values.append((pred - batch.Y_tau).flatten().abs())
+            values.append((pred.flatten() - batch.Y_tau.flatten()).abs())
         elif legacy:
             label = batch.X_users if task == "TUL" else batch.Y_location
             values.append((pred == label[:, None]).nonzero()[:, 1] + 1)
@@ -189,12 +217,17 @@ def evaluate(model, data, task, legacy, geo):
             values.append(pred)
     v = torch.cat(values).float()
     if task == "TP":
-        return dict(mae=v.mean().item(), rmse=v.square().mean().sqrt().item())
+        # Report MAPE as a ratio, with a minimum denominator of one minute.
+        return dict(mae=v.mean().item(), rmse=v.square().mean().sqrt().item(),
+                    mape=(v / data[-1].clamp_min(1)).mean().item())
     return dict(mrr=v.reciprocal().mean().item(), acc1=(v == 1).float().mean().item(),
                 acc20=(v <= 20).float().mean().item())
 
 
-def run(model, task, legacy, data, geo, epochs, seed, calibrated=False):
+def run(model, task, variant, data, geo, epochs, seed, calibrated=False):
+    if calibrated and variant != "v1":
+        raise ValueError("Only the historical v1 calibration experiment is supported")
+    legacy = variant == "original"
     torch.manual_seed(seed)
     rng = torch.Generator().manual_seed(seed)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.003, weight_decay=1e-5, amsgrad=True)
@@ -244,29 +277,39 @@ def run(model, task, legacy, data, geo, epochs, seed, calibrated=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, required=True, help="Trusted 7a20042 checkout")
+    parser.add_argument("--previous", type=Path, help="Trusted c98c986 checkout (default: local Git)")
     parser.add_argument("--cities", nargs="+", default=["NYC", "TKY"])
+    parser.add_argument("--tasks", nargs="+", choices=("POI", "TUL", "TP"),
+                        default=["POI", "TUL", "TP"])
     parser.add_argument("--seeds", nargs="+", type=int, default=[11, 23, 47])
     parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--calibrated-only", action="store_true",
-                        help="Run only updated models, with optional validation calibration")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--variants", nargs="+", choices=VARIANTS, default=VARIANTS,
+                           help="Uncalibrated variants to train (default: all three)")
+    selection.add_argument("--calibrated-only", action="store_true",
+                           help="Reproduce only the historical v1 calibration experiment")
     args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+    variants = ("v1",) if args.calibrated_only else args.variants
     torch.set_num_threads(1)
-    old = load_baseline(args.baseline, "STCCR")
-    old_tp = load_baseline(args.baseline, "STCCR_TP")
+    modules = {}
+    for module in ("STCCR", "STCCR_TP"):
+        modules[module] = (load_baseline(args.baseline, module), load_baseline(args.previous, module))
     for city in args.cities:
         windows, features, geo = read_city(args.data / f"dataset_TSMC2014_{city}.txt")
-        for task in ("POI", "TUL", "TP"):
+        for task in args.tasks:
             data = prepare(windows, task)
+            old, previous = modules["STCCR_TP" if task == "TP" else "STCCR"]
             for seed in args.seeds:
                 torch.manual_seed(seed)
-                pair = models(task, old_tp if task == "TP" else old, features, data[0])
-                for legacy, model in zip((True, False), pair):
-                    if args.calibrated_only and legacy:
-                        continue
-                    result = run(model, task, legacy, data, geo, args.epochs, seed,
+                initialized = models(task, old, features, data[0], previous)
+                for variant in variants:
+                    result = run(initialized[variant], task, variant, data, geo, args.epochs, seed,
                                  calibrated=args.calibrated_only)
-                    print(json.dumps(dict(city=city, task=task, seed=seed, legacy=legacy,
+                    print(json.dumps(dict(city=city, task=task, seed=seed, variant=variant,
+                                          legacy=variant == "original", calibrated=args.calibrated_only,
                                           sizes=[len(d[0]) for d in data], **result)), flush=True)
 
 
