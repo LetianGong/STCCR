@@ -43,6 +43,17 @@ class PaperProtocolTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 training.read_options("STCCR_wee_TP.conf", ["--paper", *flag], time_prediction=True)
 
+    def test_extensions_require_explicit_publication_profile(self):
+        for cli in (["--bit-geohash"], ["--prefix-budget", "3"],
+                    ["--paper", "--prefix-budget", "-1"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                training.read_options("STCCR_wee_POI.conf", cli)
+        with redirect_stdout(StringIO()):
+            args, *_ = training.read_options(
+                "STCCR_wee_POI.conf", ["--paper", "--bit-geohash", "--prefix-budget", "8"])
+        self.assertTrue(args.bit_geohash)
+        self.assertEqual(args.prefix_budget, 8)
+
     def test_statistics_use_history_only(self):
         def dataset(values):
             return SimpleNamespace(X_taus=[np.array(values, dtype=np.float32)],
@@ -150,6 +161,18 @@ class PaperProtocolTests(unittest.TestCase):
             self.assertTrue(all("eval" in c.args[0] for c in model.call_args_list))
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 paper.main([*cli, "--batch-size", "8"])
+            model.reset_mock()
+            variant = [*cli, "--bit-geohash", "--prefix-budget", "20"]
+            paper.main(variant)
+            self.assertEqual(model.call_count, 5)
+            for call in model.call_args_list:
+                flags = call.args[0]
+                self.assertIn("--bit-geohash", flags)
+                self.assertEqual(flags[flags.index("--prefix-budget") + 1], "20")
+                self.assertNotIn("--mode", flags)
+            model.reset_mock()
+            paper.main(variant)
+            self.assertTrue(all("eval" in c.args[0] for c in model.call_args_list))
 
 
 if __name__ == "__main__":

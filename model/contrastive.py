@@ -8,6 +8,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence, pad_packed_sequence
 
+from model.geohash import GeohashBits
+
 
 def make_encoder(kind, input_size, hidden_size, layers, dropout=0.0):
     if kind not in ("GRU", "LSTM", "BiGRU", "BiLSTM"):
@@ -36,17 +38,49 @@ class TargetLayout:
 
     def pack(self, features, encoder):
         if encoder.bidirectional and len(self.rows) != len(self.lengths):
-            # A reverse RNN on the full trajectory would see future check-ins.
-            # Pack indices first so each observed prefix only gathers the real
-            # events. Expanding [targets, max_length, width] can exhaust memory.
-            columns = torch.arange(features.size(1), device=features.device)
-            positions = self.rows[:, None] * features.size(1) + columns
-            packed = pack_padded_sequence(positions, self.prefixes, batch_first=True,
-                                          enforce_sorted=False)
-            observed = features.flatten(0, 1).index_select(0, packed.data)
-            return PackedSequence(observed, packed.batch_sizes,
-                                  packed.sorted_indices, packed.unsorted_indices)
+            return self._pack_prefixes(features, self.rows, self.prefixes)
         return pack_padded_sequence(features, self.lengths, batch_first=True, enforce_sorted=False)
+
+    @staticmethod
+    def _pack_prefixes(features, rows, prefixes):
+        # A reverse RNN over a complete trajectory would see future check-ins.
+        # Gather only valid prefix events, never a [targets, max_length, width] copy.
+        columns = torch.arange(features.size(1), device=features.device)
+        positions = rows[:, None] * features.size(1) + columns
+        packed = pack_padded_sequence(positions, prefixes, batch_first=True, enforce_sorted=False)
+        observed = features.flatten(0, 1).index_select(0, packed.data)
+        return PackedSequence(observed, packed.batch_sizes,
+                              packed.sorted_indices, packed.unsorted_indices)
+
+    def groups(self, budget):
+        """Consecutive independent prefixes. A single long prefix stays intact."""
+        if budget < 1:
+            raise ValueError("A positive prefix budget is required")
+        first = used = 0
+        for i, length in enumerate(self.prefixes.tolist()):
+            if used and used + length > budget:
+                yield slice(first, i)
+                first, used = i, 0
+            used += length
+        yield slice(first, len(self.prefixes))
+
+    def encode_bounded(self, features, encoder, groups):
+        """Recompute GRU activations one group at a time in backward."""
+        if not encoder.bidirectional:
+            raise ValueError("Budgeted encoding requires a bidirectional encoder")
+
+        def encode_group(x, rows, prefixes):
+            return self.encode(encoder, self._pack_prefixes(x, rows, prefixes))
+
+        outputs = []
+        for group in groups:
+            args = (features, self.rows[group], self.prefixes[group])
+            if torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+                outputs.append(checkpoint(encode_group, *args, use_reentrant=False))
+            else:
+                outputs.append(encode_group(*args))
+        return torch.cat(outputs, dim=0)
 
     def encode(self, encoder, packed):
         sequence, state = encoder(packed)
@@ -124,6 +158,21 @@ class MultiPrototypes(nn.Module):
 class ContrastiveModel(nn.Module):
     """Common contrastive path. Subclasses provide the task-specific projection head."""
 
+    prefix_budget = 0
+
+    def encode_views(self, layout, space, time, spatial_encoder, contrast):
+        # Only split the independent supervised prefixes. A contrastive batch
+        # must keep its original negatives and update the queue exactly once.
+        if self.prefix_budget and not contrast and int(layout.prefixes.sum()) > self.prefix_budget:
+            groups = list(layout.groups(self.prefix_budget))
+            spatial = layout.encode_bounded(space, spatial_encoder, groups)
+            temporal = layout.encode_bounded(time, self.temporal_encoder, groups)
+            return spatial, temporal, None
+        packed_space = layout.pack(space, spatial_encoder)
+        packed_time = layout.pack(time, self.temporal_encoder)
+        return (layout.encode(spatial_encoder, packed_space),
+                layout.encode(self.temporal_encoder, packed_time), packed_time)
+
     def user_features(self, embedding, ids):
         if self.social is None:
             return embedding(ids)
@@ -144,10 +193,27 @@ class ContrastiveModel(nn.Module):
         self.geohash_dense = nn.Linear(12, config.geohash_size)
         return config.loc_emb_size + config.geohash_size + config.category_size
 
+    def enable_bit_geohash(self):
+        """Replace the scalar projection before fitting an experimental paper model."""
+        if not self.paper_mode:
+            raise ValueError("Bit geohashes require the publication model")
+        original = self.geohash_dense
+        if isinstance(original, GeohashBits):
+            return
+        # Keep subsequent sampling, dropout and shared weight initialization paired.
+        with torch.random.fork_rng(devices=[]):
+            self.geohash_dense = GeohashBits(original.out_features).to(original.weight)
+
     def venue_features(self, loc, embeddings, geohashes):
         category = self.category_dense(F.embedding(loc, self.category_vector))
         geohash = self.geohash_dense(geohashes)
-        return torch.cat([embeddings, geohash, category], dim=-1)
+        channels = [embeddings, geohash, category]
+        if isinstance(self.geohash_dense, GeohashBits):
+            # Match channel RMS for this event alone. Using batch statistics
+            # here could leak later visits into preceding prediction positions.
+            channels = [F.normalize(x, dim=-1, eps=1e-6) * math.sqrt(x.shape[-1])
+                        for x in channels]
+        return torch.cat(channels, dim=-1)
 
     def init_contrastive(self, config, feature_size, user_size, dropout):
         self.social = None

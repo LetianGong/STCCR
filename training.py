@@ -21,12 +21,16 @@ def read_options(default_config, argv=None, *, time_prediction=False):
     parser.add_argument("--config", type=Path, default=Path(__file__).parent / "config" / default_config)
     parser.add_argument("--dataroot", type=Path, default=Path("./STCCR_data"))
     parser.add_argument("--mode", choices=("train", "eval", "test"))
-    parser.add_argument("--device", default="auto", help="auto, cpu, cuda or cuda:N")
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N or mps")
     parser.add_argument("--social-edges", type=Path,
                         help="Optional [2, E] .npy friendships in internal user IDs for POI or TP")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--paper", action="store_true",
                         help="Use the publication model, Table 4 settings and two-stage training")
+    parser.add_argument("--bit-geohash", action="store_true",
+                        help="Experimental paper variant with binary geohashes and normalized venue inputs")
+    parser.add_argument("--prefix-budget", type=int, default=0,
+                        help="Bound supervised BiGRU events per group. Zero disables grouping.")
     parser.add_argument("--smoke", action="store_true",
                         help="Paper pipeline check on 64/16/16 sessions and one epoch per stage")
     parser.add_argument("--epochs", type=int, help="Override max_epochs")
@@ -50,6 +54,8 @@ def read_options(default_config, argv=None, *, time_prediction=False):
         parser.add_argument("--tul-session-only", action="store_true",
                             help="Remove historical sessions from TUL training and queries")
     args = parser.parse_args(argv)
+    if args.prefix_budget < 0 or (not args.paper and (args.prefix_budget or args.bit_geohash)):
+        parser.error("--bit-geohash and nonnegative --prefix-budget require --paper")
     if args.paper and args.batch_size is not None and args.batch_size < 2:
         parser.error("Contrastive pretraining needs a batch size of at least two")
     if args.smoke and (not args.paper or args.epochs is not None or args.pretrain_epochs is not None):
@@ -101,6 +107,9 @@ def read_options(default_config, argv=None, *, time_prediction=False):
             device = torch.device("cuda", index if 0 <= index < torch.cuda.device_count() else 0)
     else:
         device = torch.device(args.device)
+        if device.type == "mps":
+            if device.index not in (None, 0) or not torch.backends.mps.is_available():
+                parser.error("MPS unavailable. Use --device cpu or auto")
         if device.type == "cuda" and not torch.cuda.is_available():
             parser.error("CUDA unavailable. Use --device cpu or auto")
     random.seed(args.seed)
@@ -281,6 +290,12 @@ def run(model, task, datasets, collate, args, config, name, device, nni):
     directory = args.output_dir / name / ("STCCR_" + task)
     if getattr(args, "paper", False):
         directory = directory / "paper" / f"seed-{args.seed}"
+        if getattr(args, "bit_geohash", False):
+            model.enable_bit_geohash()
+            directory /= "bit_geohash"
+        model.prefix_budget = getattr(args, "prefix_budget", 0)
+        if model.prefix_budget:
+            directory /= f"budget-{model.prefix_budget}"
     if getattr(args, "smoke", False):
         from torch.utils.data import Subset
         directory /= "smoke"

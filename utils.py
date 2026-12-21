@@ -170,6 +170,10 @@ def _evaluate_classification(
             ranks = (first + 1).float().masked_fill(~valid, torch.inf)
         if ranks.numel() != target.numel():
             raise ValueError("Expected one rank per target")
+        # MPS cannot aggregate in float64. Only move the reduced rankings and
+        # scalar loss, keeping the potentially large vocabulary scores on MPS.
+        if ranks.device.type == "mps":
+            ranks, loss = ranks.cpu(), loss.cpu()
         count += ranks.numel()
         loss_sum = loss_sum + loss.double() * ranks.numel()
         hit_sum = hit_sum + (ranks[:, None] <= torch.arange(1, 21, device=ranks.device)).sum(0)
@@ -227,7 +231,11 @@ def _evaluate_time(loader, model, save_filename, params_path, *, legacy=False, r
                 nll, = extra
                 if nll.numel() != mean.numel():
                     raise ValueError("Expected one log density per interval")
+                if nll.device.type == "mps":
+                    nll = nll.cpu()
                 nll_sum = nll_sum + nll.double().sum()
+        if mean.device.type == "mps":
+            mean, loss = mean.cpu(), loss.cpu()
         truth = torch.as_tensor(truth, device=mean.device).reshape(-1)
         mean = mean.reshape(-1)
         if truth.shape != mean.shape:

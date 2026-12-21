@@ -182,10 +182,10 @@ class STCCR_TP(ContrastiveModel):
         if self.paper_mode:
             places = self.venue_features(loc, places, input.X_all_geohash)
             time_features = torch.cat((time_features, self.emb_tim(input.X_all_tim)), dim=-1)
-        packed_space = layout.pack(places, self.rnn)
-        packed_time = layout.pack(time_features, self.rnn_tau)
-        spatial = layout.encode(self.rnn, packed_space)
-        temporal = layout.encode(self.rnn_tau, packed_time)
+        spatial, temporal, packed_time = self.encode_views(
+            layout, places, time_features, self.rnn,
+            contrast=mode == "pretrain" or (mode == "train" and cont_conf is not None and any(cont_conf)),
+        )
         users = self.user_features(self.emb_uid, input.X_user)[layout.rows]
         if mode == 'pretrain':
             flags = [1, 1, 0, 1] if cont_conf is None else cont_conf

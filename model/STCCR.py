@@ -107,10 +107,10 @@ class STCCR(ContrastiveModel):
         times = self.emb_tim(batch.X_all_tim)
         gaps = batch.X_tau[:, :loc.shape[1]].to(times)
         temporal_features = torch.cat((gaps.unsqueeze(-1), times), dim=-1)
-        packed_space = layout.pack(spatial_features, self.spatial_encoder)
-        packed_time = layout.pack(temporal_features, self.temporal_encoder)
-        spatial = layout.encode(self.spatial_encoder, packed_space)
-        temporal = layout.encode(self.temporal_encoder, packed_time)
+        spatial, temporal, packed_time = self.encode_views(
+            layout, spatial_features, temporal_features, self.spatial_encoder,
+            contrast=mode == "pretrain" or (mode == "train" and cont_conf is not None and any(cont_conf)),
+        )
 
         features = [spatial, temporal]
         users = None

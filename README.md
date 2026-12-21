@@ -14,9 +14,11 @@ python -m benchmarks.paper --smoke --device cpu --dataroot ./STCCR_data
 
 The short run checks the pipeline. Use `--run` for score comparisons. The paper profile disables calibration, retrieval and rhythm residuals. The full five-seed results remain unverified.
 
+[Spatial encoder experiment and memory controls](benchmarks/PAPER.md#spatial-encoder-experiment-and-memory-controls) describes the optional `--bit-geohash` model and `--prefix-budget` for long histories. Both are off by default. The [paired NYC, Tokyo and WeePlace TUL comparisons](benchmarks/PAPER.md#paired-tul-validation-on-all-three-releases) use training and validation trajectories only. These small, uncalibrated experiments use three seeds and a fixed sample of users per release. WeePlace includes just 23 sampled users, so its Acc@20 is close to saturation.
+
 ## Quick start with the extended model
 
-Use Python 3.10+ in a virtual environment. Install a suitable PyTorch build for the target device. The standard path runs on CPU or CUDA without DGL or NNI.
+Use Python 3.10+ in a virtual environment. Install a suitable PyTorch build for the target device. The standard path runs on CPU or CUDA without DGL or NNI. Supported Macs can opt into [Apple GPU evaluation and training](benchmarks/PAPER.md#apple-gpu-check) with `--device mps`.
 
 ```sh
 python -m pip install -r requirements.txt

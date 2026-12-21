@@ -14,6 +14,8 @@ def validation_contrast(model, val_loader, task, queue):
     """
     device = next(model.parameters()).device
     devices = [device.index] if device.type == "cuda" else []
+    # fork_rng below saves the CPU and selected CUDA streams only.
+    mps_state = torch.mps.get_rng_state() if device.type == "mps" else None
     modes = [(layer, layer.training) for layer in model.modules()]
     # DataLoader can hold separate generators for shuffling and worker seeds.
     generators = {}
@@ -25,6 +27,8 @@ def validation_contrast(model, val_loader, task, queue):
     with torch.random.fork_rng(devices=devices):
         try:
             torch.random.default_generator.manual_seed(0)
+            if mps_state is not None:
+                torch.mps.manual_seed(0)
             for index in devices:
                 torch.cuda.default_generators[index].manual_seed(0)
             for generator in generators:
@@ -44,6 +48,8 @@ def validation_contrast(model, val_loader, task, queue):
                 total = total + (losses[0] + losses[1] + losses[3]) * size
                 count += size
         finally:
+            if mps_state is not None:
+                torch.mps.set_rng_state(mps_state)
             for layer, training in modes:
                 layer.training = training
             for generator, state in generators.items():

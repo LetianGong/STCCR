@@ -83,6 +83,16 @@ def compare(dataset, task, trials):
     return result
 
 
+def variant(opts):
+    """Omit default flags so unmodified original trial records can still replay."""
+    options = {}
+    if opts.bit_geohash:
+        options["bit_geohash"] = True
+    if opts.prefix_budget:
+        options["prefix_budget"] = opts.prefix_budget
+    return options
+
+
 def profile(config, dataset, task, seed, opts):
     settings = configparser.ConfigParser()
     settings.read(config, encoding="utf-8")
@@ -93,6 +103,7 @@ def profile(config, dataset, task, seed, opts):
         training["pretrain_epochs"] = training["max_epochs"] = "1"
     return {
         "dataset": dataset, "task": task, "seed": seed, "smoke": opts.smoke,
+        **variant(opts),
         "calibration": False, "social_edges": False,
         "manifest_sha256": file_digest(Path(__file__).with_name("release.json")),
         "settings": {section: dict(settings[section]) for section in settings.sections()},
@@ -115,6 +126,7 @@ def run(opts):
         return report
     report["mode"] = "smoke" if opts.smoke else "five_seed"
     report["batch_size"] = opts.batch_size
+    report.update(variant(opts))
     report["seeds"] = [42] if opts.smoke else list(SEEDS)
     report["classification_units"] = "percent"
     report["time_units"] = "minutes, NLL in nats, MAPE as a ratio with a 0.01 minute floor"
@@ -137,6 +149,10 @@ def run(opts):
                        "--seed", str(seed), "--batch-size", str(opts.batch_size)]
                 if opts.smoke:
                     cli.append("--smoke")
+                if opts.bit_geohash:
+                    cli.append("--bit-geohash")
+                if opts.prefix_budget:
+                    cli.extend(["--prefix-budget", str(opts.prefix_budget)])
                 replay = opts.eval_only or (opts.resume and path.with_suffix(".json").is_file())
                 if replay:
                     check_run(path, protocol)
@@ -169,6 +185,10 @@ def main(argv=None):
     parser.add_argument("--tasks", nargs="+", choices=("POI", "TUL", "TP"), default=["POI", "TUL", "TP"])
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--bit-geohash", action="store_true",
+                        help="Experimental binary geohashes with normalized venue inputs")
+    parser.add_argument("--prefix-budget", type=int, default=0,
+                        help="Group supervised prefixes by total number of recurrent events")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true", help="Train all five seeds on the full splits")
     mode.add_argument("--smoke", action="store_true", help="Pipeline check only, no score comparisons")
@@ -183,6 +203,12 @@ def main(argv=None):
         parser.error("Contrastive training needs a batch size of at least two")
     if opts.batch_size is None:
         opts.batch_size = 8 if opts.smoke else 64
+    if opts.prefix_budget < 0:
+        parser.error("--prefix-budget must be nonnegative")
+    if opts.bit_geohash:
+        opts.output_dir /= "bit_geohash"
+    if opts.prefix_budget:
+        opts.output_dir /= f"budget-{opts.prefix_budget}"
     opts.output_dir.mkdir(parents=True, exist_ok=True)
     report = run(opts)
     payload = json.dumps(report, allow_nan=False, indent=2)
